@@ -121,6 +121,102 @@ function assinantePublico(a) {
     status: statusAssinante(a), criadoEm: a.criadoEm,
   };
 }
+async function criarAssinante(dados) {
+  const nome = String((dados && dados.nome) || '').trim();
+  if (!nome) { const e = new Error('Informe o nome do assinante.'); e.status = 400; throw e; }
+  const dias = inteiroOuPadrao(dados.dias, 30);
+  const ativar = dados.ativar !== false && dados.ativar !== 'false';
+  const assinante = {
+    id: crypto.randomUUID(),
+    nome: nome.slice(0, 120),
+    contato: String(dados.contato || '').trim().slice(0, 120),
+    codigo: gerarCodigoAcesso(),
+    bloqueado: false,
+    vencimento: ativar
+      ? new Date(Date.now() + dias * 24 * 60 * 60 * 1000).toISOString() : null,
+    criadoEm: new Date().toISOString(),
+  };
+  planos.assinantes.push(assinante);
+  await salvarPlanos();
+  return assinante;
+}
+async function aplicarAcaoAssinante(id, acao, dados) {
+  const indice = planos.assinantes.findIndex((a) => a.id === id);
+  if (indice < 0) { const e = new Error('Assinante não encontrado.'); e.status = 404; throw e; }
+  const assinante = planos.assinantes[indice];
+  if (acao === 'apagar' || acao === 'remover') {
+    planos.assinantes.splice(indice, 1);
+    await salvarPlanos();
+    return { assinante, removido: true };
+  }
+  const dias = inteiroOuPadrao(dados && dados.dias, 30);
+  if (acao === 'renovar' || acao === 'ativar') {
+    const base = Math.max(Date.now(),
+      assinante.vencimento ? new Date(assinante.vencimento).getTime() : 0);
+    assinante.vencimento = new Date(base + dias * 24 * 60 * 60 * 1000).toISOString();
+    assinante.bloqueado = false;
+  } else if (acao === 'bloquear') {
+    assinante.bloqueado = true;
+  } else if (acao === 'desbloquear') {
+    assinante.bloqueado = false;
+  } else {
+    const e = new Error('Ação inválida.'); e.status = 400; throw e;
+  }
+  await salvarPlanos();
+  return { assinante, removido: false };
+}
+function formatarDataBR(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return isNaN(d) ? '—' : d.toLocaleDateString('pt-BR');
+}
+function rotuloStatusServidor(a) {
+  const st = statusAssinante(a);
+  return st === 'ativa' ? '✅ Ativa' : (st === 'bloqueada' ? '⛔ Bloqueada' : '⌛ Vencida');
+}
+function formatarTamanhoServidor(bytes) {
+  if (bytes > 1024 * 1024 * 1024) return (bytes / 1073741824).toFixed(2) + ' GB';
+  if (bytes > 1024 * 1024) return (bytes / 1048576).toFixed(1) + ' MB';
+  return Math.round(bytes / 1024) + ' KB';
+}
+// Linhas já prontas no HTML: a lista e os botões existem mesmo sem JS.
+// Cada ação é um formulário nativo (POST) com confirmação só como reforço.
+function linhasAssinantesHtml() {
+  if (!planos.assinantes.length) {
+    return '<tr><td colspan="5">Nenhum assinante ainda.</td></tr>';
+  }
+  return planos.assinantes.map((a) => {
+    const base = '/admin/assinantes/' + encodeURIComponent(a.id);
+    const bloquear = a.bloqueado ? 'desbloquear' : 'bloquear';
+    return '<tr><td>' + escaparHtml(a.nome + (a.contato ? ' (' + a.contato + ')' : '')) +
+      '</td><td><strong>' + escaparHtml(a.codigo) + '</strong></td><td>' +
+      rotuloStatusServidor(a) + '</td><td>' + formatarDataBR(a.vencimento) + '</td><td>' +
+      '<form method="post" action="' + base + '/renovar" style="display:inline">' +
+      '<button type="submit" class="secundario">↻ +30 dias</button></form> ' +
+      '<form method="post" action="' + base + '/' + bloquear + '" style="display:inline">' +
+      '<button type="submit" class="' + (a.bloqueado ? 'secundario' : 'perigo') + '">' +
+      (a.bloqueado ? 'Desbloquear' : 'Bloquear') + '</button></form> ' +
+      '<form method="post" action="' + base + '/apagar" style="display:inline" ' +
+      'onsubmit="return confirm(\'Remover este assinante? ' +
+      'O código dele para de funcionar.\')">' +
+      '<button type="submit" class="perigo" title="Remover assinante">🗑</button></form>' +
+      '</td></tr>';
+  }).join('');
+}
+function linhasCatalogoHtml() {
+  const itens = catalogoOrdenado();
+  if (!itens.length) return '<tr><td colspan="5">Nenhum item no catálogo ainda.</td></tr>';
+  return itens.map((item) => {
+    const detalhe = item.temporada ? ('T' + item.temporada + ' E' + item.episodio) : '—';
+    return '<tr><td>' + escaparHtml(item.titulo) + '</td><td>' +
+      escaparHtml(item.categoria) + '</td><td>' + detalhe + '</td><td>' +
+      formatarTamanhoServidor(item.tamanho) + '</td><td>' +
+      '<form method="post" action="/admin/item/' + encodeURIComponent(item.id) +
+      '/apagar" style="display:inline" onsubmit="return confirm(\'Apagar este item do servidor? O vídeo e a capa serão removidos. Essa ação não tem volta.\')">' +
+      '<button type="submit" class="perigo" title="Apagar do servidor">🗑 Apagar</button>' +
+      '</form></td></tr>';
+  }).join('');
+}
 function buscarAssinantePorCodigo(codigo) {
   const c = String(codigo || '').trim().toUpperCase();
   if (!c) return null;
@@ -554,10 +650,25 @@ async function tratarUpload(req, res, nativo) {
   enviarJson(res, 201, { ok: true, itens: criados.map(itemPublico) });
 }
 
-async function tratarExcluir(req, res, id) {
-  if (!estaAutenticado(req)) return erroJson(res, 401, 'Não autorizado.');
+async function tratarExcluir(req, res, id, nativo) {
+  if (!estaAutenticado(req)) {
+    if (nativo) {
+      res.writeHead(302, { Location: '/admin?catalogo=sessao#catalogo' });
+      return res.end();
+    }
+    return erroJson(res, 401, 'Não autorizado.');
+  }
   const indice = catalogo.findIndex((i) => i.id === id);
-  if (indice < 0) return erroJson(res, 404, 'Item não encontrado.');
+  if (indice < 0) {
+    if (nativo) {
+      res.writeHead(302, {
+        Location: '/admin?catalogo=erro&msg=' +
+          encodeURIComponent('Item não encontrado.') + '#catalogo',
+      });
+      return res.end();
+    }
+    return erroJson(res, 404, 'Item não encontrado.');
+  }
   const [item] = catalogo.splice(indice, 1);
   await salvarCatalogo();
   await fsp.unlink(path.join(DIR_VIDEOS, path.basename(item.arquivoVideo))).catch(() => {});
@@ -565,6 +676,13 @@ async function tratarExcluir(req, res, id) {
   if (item.arquivoCapa &&
       !catalogo.some((i) => i.arquivoCapa === item.arquivoCapa)) {
     await fsp.unlink(path.join(DIR_CAPAS, path.basename(item.arquivoCapa))).catch(() => {});
+  }
+  if (nativo) {
+    res.writeHead(302, {
+      Location: '/admin?catalogo=ok&msg=' + encodeURIComponent(
+        '🗑 "' + item.titulo + '" apagado do servidor.') + '#catalogo',
+    });
+    return res.end();
   }
   enviarJson(res, 200, { ok: true, excluido: itemPublico(item) });
 }
@@ -774,7 +892,7 @@ function paginaLogin(erro) {
 </main></body></html>`;
 }
 
-function paginaAdmin(avisoPlano, avisoUpload) {
+function paginaAdmin(avisoPlano, avisoUpload, avisoAssinante, avisoCatalogo) {
   return `<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -896,14 +1014,14 @@ function enviarUpload(e) {
   <form id="formPlano" method="post" action="/admin/plano" onsubmit="return salvarPlano(event)">
     <div class="linha">
       <div class="campo"><label for="precoMensal">Preço mensal</label>
-        <input id="precoMensal" name="precoMensal" placeholder="Ex.: R$ 15,00/mês"></div>
+        <input id="precoMensal" name="precoMensal" value="${escaparHtml(planos.config.precoMensal || '')}" placeholder="Ex.: R$ 15,00/mês"></div>
       <div class="campo"><label for="recebedor">Nome do recebedor</label>
-        <input id="recebedor" name="recebedor" placeholder="Nome que aparece no Pix"></div>
+        <input id="recebedor" name="recebedor" value="${escaparHtml(planos.config.recebedor || '')}" placeholder="Nome que aparece no Pix"></div>
     </div>
     <div class="campo"><label for="chavePix">Chave Pix</label>
-      <input id="chavePix" name="chavePix" placeholder="E-mail, telefone, CPF/CNPJ ou chave aleatória"></div>
+      <input id="chavePix" name="chavePix" value="${escaparHtml(planos.config.chavePix || '')}" placeholder="E-mail, telefone, CPF/CNPJ ou chave aleatória"></div>
     <div class="campo"><label for="contato">WhatsApp/contato para enviar o comprovante</label>
-      <input id="contato" name="contato" placeholder="Ex.: WhatsApp (11) 99999-9999"></div>
+      <input id="contato" name="contato" value="${escaparHtml(planos.config.contato || '')}" placeholder="Ex.: WhatsApp (11) 99999-9999"></div>
     <button type="submit" id="botaoSalvarPlano" style="width:100%">Salvar plano</button>
     <div id="mensagemPlano" aria-live="polite">${avisoPlano || ''}</div>
   </form>
@@ -971,27 +1089,77 @@ function salvarPlano(e) {
 }
 </script>
 
-  <h3 style="margin-top:28px">Assinantes</h3>
+  <h3 id="assinantes" style="margin-top:28px">Assinantes</h3>
   <p class="meta">Quando a pessoa pagar no Pix e mandar o comprovante, cadastre aqui: o código de acesso é gerado e já vale por 30 dias. Passe o código pra ela colar no app.</p>
-  <form id="formAssinante">
+  <form id="formAssinante" method="post" action="/admin/assinantes" onsubmit="return cadastrarAssinante(event)">
     <div class="linha">
       <div class="campo"><label for="assNome">Nome *</label>
-        <input id="assNome" required placeholder="Nome do assinante"></div>
+        <input id="assNome" name="nome" required placeholder="Nome do assinante"></div>
       <div class="campo"><label for="assContato">Contato (WhatsApp/e-mail)</label>
-        <input id="assContato" placeholder="Para você saber quem é"></div>
+        <input id="assContato" name="contato" placeholder="Para você saber quem é"></div>
     </div>
-    <button type="submit" style="width:100%">➕ Cadastrar e ativar 30 dias</button>
+    <button type="submit" id="botaoCadastrarAssinante" style="width:100%">➕ Cadastrar e ativar 30 dias</button>
+    <div id="mensagemAssinante" aria-live="polite">${avisoAssinante || ''}</div>
   </form>
+<script>
+// Registrado logo após o formulário: mesmo se algo falhar depois, o
+// Cadastrar já funciona e mostra o código logo abaixo do botão. Se o JS
+// nem rodar, o formulário envia nativamente para POST /admin/assinantes
+// e o servidor cria o assinante e volta mostrando o código aqui.
+function mostrarMensagemAssinante(texto, classe) {
+  var div = document.getElementById('mensagemAssinante');
+  div.innerHTML = '';
+  var p = document.createElement('p'); p.className = classe; p.textContent = texto;
+  div.appendChild(p);
+  if (typeof mostrarMensagem === 'function') mostrarMensagem(texto, classe);
+}
+function cadastrarAssinante(e) {
+  if (e && e.preventDefault) e.preventDefault();
+  var botao = document.getElementById('botaoCadastrarAssinante');
+  botao.disabled = true; botao.textContent = 'Cadastrando…';
+  mostrarMensagemAssinante('Cadastrando assinante…', 'meta');
+  fetch('/api/admin/assinantes', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nome: document.getElementById('assNome').value,
+      contato: document.getElementById('assContato').value,
+    }),
+  }).then(function (r) {
+    return r.json().catch(function () { return {}; }).then(function (d) {
+      if (r.status === 401) {
+        throw new Error('Sua sessão caiu (o servidor reiniciou). Recarregue esta página, entre com a senha de novo e cadastre outra vez — seus dados continuam nos campos.');
+      }
+      if (!r.ok) throw new Error(d.erro || ('código ' + r.status));
+      return d;
+    });
+  }).then(function (d) {
+    var a = d.assinante || {};
+    var venc = a.vencimento ? new Date(a.vencimento).toLocaleDateString('pt-BR') : '';
+    mostrarMensagemAssinante('✅ Assinante criado! Código de acesso: ' + a.codigo +
+      (venc ? ' (vale até ' + venc + ')' : '') +
+      '. Passe esse código pra pessoa colar no app.', 'ok');
+    document.getElementById('formAssinante').reset();
+    if (typeof carregarPlanos === 'function') carregarPlanos();
+  }).catch(function (err) {
+    mostrarMensagemAssinante('❌ Não consegui cadastrar: ' + err.message, 'erro');
+  }).then(function () {
+    botao.disabled = false; botao.textContent = '➕ Cadastrar e ativar 30 dias';
+  });
+  return false;
+}
+</script>
   <div style="overflow-x:auto;margin-top:14px"><table>
     <thead><tr><th>Nome</th><th>Código de acesso</th><th>Status</th><th>Vencimento</th><th>Ações</th></tr></thead>
-    <tbody id="listaAssinantes"></tbody>
+    <tbody id="listaAssinantes">${linhasAssinantesHtml()}</tbody>
   </table></div>
 
-  <h2 style="margin-top:36px">No catálogo</h2>
+  <h2 id="catalogo" style="margin-top:36px">No catálogo</h2>
   <p class="meta">Use o botão <strong>🗑 Apagar</strong> para remover um filme ou episódio do servidor (o vídeo e a capa são apagados).</p>
+  <div id="mensagemCatalogo" aria-live="polite">${avisoCatalogo || ''}</div>
   <div style="overflow-x:auto"><table>
     <thead><tr><th>Título</th><th>Categoria</th><th>Temp./Ep.</th><th>Tamanho</th><th>Ação</th></tr></thead>
-    <tbody id="lista"></tbody>
+    <tbody id="lista">${linhasCatalogoHtml()}</tbody>
   </table></div>
 </main>
 <script>
@@ -1000,6 +1168,24 @@ function mostrarMensagem(texto, classe) {
   div.innerHTML = '';
   var p = document.createElement('p'); p.className = classe; p.textContent = texto;
   div.appendChild(p);
+}
+function mostrarMensagemCatalogo(texto, classe) {
+  var div = document.getElementById('mensagemCatalogo');
+  if (div) {
+    div.innerHTML = '';
+    var p = document.createElement('p'); p.className = classe; p.textContent = texto;
+    div.appendChild(p);
+  }
+  mostrarMensagem(texto, classe);
+}
+function formAcaoNativo(action, rotulo, classe, confirmacao) {
+  var form = document.createElement('form');
+  form.method = 'post'; form.action = action; form.style.display = 'inline';
+  if (confirmacao) form.onsubmit = function () { return confirm(confirmacao); };
+  var botao = document.createElement('button');
+  botao.type = 'submit'; botao.className = classe; botao.textContent = rotulo;
+  form.appendChild(botao);
+  return form;
 }
 function formatarTamanho(bytes) {
   if (bytes > 1024 * 1024 * 1024) return (bytes / 1073741824).toFixed(2) + ' GB';
@@ -1010,6 +1196,12 @@ function carregarLista() {
   fetch('/api/catalogo').then(function (r) { return r.json(); }).then(function (dados) {
     var tbody = document.getElementById('lista');
     tbody.innerHTML = '';
+    if (!(dados.itens || []).length) {
+      var trVazia = document.createElement('tr');
+      var tdVazia = document.createElement('td'); tdVazia.colSpan = 5;
+      tdVazia.textContent = 'Nenhum item no catálogo ainda.';
+      trVazia.appendChild(tdVazia); tbody.appendChild(trVazia);
+    }
     (dados.itens || []).forEach(function (item) {
       var tr = document.createElement('tr');
       [item.titulo, item.categoria,
@@ -1018,27 +1210,13 @@ function carregarLista() {
         var td = document.createElement('td'); td.textContent = texto; tr.appendChild(td);
       });
       var tdAcao = document.createElement('td');
-      var botao = document.createElement('button');
-      botao.className = 'perigo'; botao.textContent = '🗑 Apagar';
-      botao.title = 'Apagar do servidor';
-      botao.onclick = function () {
-        var detalhe = item.temporada ? (' (T' + item.temporada + ' E' + item.episodio + ')') : '';
-        if (!confirm('Apagar "' + item.titulo + '"' + detalhe + ' do servidor?\n\nO vídeo e a capa serão removidos do catálogo online. Essa ação não tem volta.')) return;
-        botao.disabled = true; botao.textContent = 'Apagando…';
-        fetch('/api/item/' + encodeURIComponent(item.id), { method: 'DELETE' })
-          .then(function (r) {
-            return r.json().catch(function () { return {}; }).then(function (dados) {
-              if (!r.ok) throw new Error(dados.erro || ('código ' + r.status));
-              mostrarMensagem('🗑 "' + item.titulo + '" apagado do servidor.', 'ok');
-              carregarLista();
-            });
-          })
-          .catch(function (e) {
-            botao.disabled = false; botao.textContent = '🗑 Apagar';
-            mostrarMensagem('❌ Não consegui apagar: ' + e.message, 'erro');
-          });
-      };
-      tdAcao.appendChild(botao); tr.appendChild(tdAcao);
+      var detalhe = item.temporada ? (' (T' + item.temporada + ' E' + item.episodio + ')') : '';
+      tdAcao.appendChild(formAcaoNativo(
+        '/admin/item/' + encodeURIComponent(item.id) + '/apagar',
+        '🗑 Apagar', 'perigo',
+        'Apagar "' + item.titulo + '"' + detalhe + ' do servidor?\n\n' +
+        'O vídeo e a capa serão removidos do catálogo online. Essa ação não tem volta.'));
+      tr.appendChild(tdAcao);
       tbody.appendChild(tr);
     });
   });
@@ -1054,12 +1232,14 @@ function rotuloStatus(a) {
   return '⌛ Vencida';
 }
 function acaoAssinante(id, acao, textoOk) {
-  fetch('/api/admin/assinantes/' + encodeURIComponent(id) + '/' + acao, { method: 'POST' })
+  fetch('/api/admin/assinantes/' + encodeURIComponent(id) + '/' + acao,
+    { method: 'POST', credentials: 'same-origin' })
     .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) {
+      if (r.status === 401) throw new Error('Sua sessão caiu. Recarregue a página e entre de novo.');
       if (!r.ok) throw new Error(d.erro || ('código ' + r.status));
-      mostrarMensagem(textoOk, 'ok'); carregarPlanos();
+      mostrarMensagemAssinante(textoOk, 'ok'); carregarPlanos();
     }); })
-    .catch(function (e) { mostrarMensagem('❌ ' + e.message, 'erro'); });
+    .catch(function (e) { mostrarMensagemAssinante('❌ ' + e.message, 'erro'); });
 }
 function carregarPlanos() {
   fetch('/api/admin/planos', { credentials: 'same-origin' }).then(function (r) { return r.json(); }).then(function (dados) {
@@ -1075,28 +1255,16 @@ function carregarPlanos() {
         var td = document.createElement('td'); td.textContent = texto; tr.appendChild(td);
       });
       var tdAcoes = document.createElement('td');
-      var renovar = document.createElement('button');
-      renovar.className = 'secundario'; renovar.textContent = '↻ +30 dias';
-      renovar.onclick = function () { acaoAssinante(a.id, 'renovar', '✅ Assinatura de ' + a.nome + ' renovada por 30 dias.'); };
-      tdAcoes.appendChild(renovar);
-      var bloquear = document.createElement('button');
-      bloquear.className = a.bloqueado ? 'secundario' : 'perigo';
-      bloquear.textContent = a.bloqueado ? 'Desbloquear' : 'Bloquear';
-      bloquear.style.marginLeft = '6px';
-      bloquear.onclick = function () {
-        acaoAssinante(a.id, a.bloqueado ? 'desbloquear' : 'bloquear',
-          a.bloqueado ? '✅ ' + a.nome + ' desbloqueado.' : '⛔ ' + a.nome + ' bloqueado.');
-      };
-      tdAcoes.appendChild(bloquear);
-      var apagar = document.createElement('button');
-      apagar.className = 'perigo'; apagar.textContent = '🗑';
-      apagar.style.marginLeft = '6px'; apagar.title = 'Remover assinante';
-      apagar.onclick = function () {
-        if (!confirm('Remover o assinante ' + a.nome + '? O código dele para de funcionar.')) return;
-        fetch('/api/admin/assinantes/' + encodeURIComponent(a.id), { method: 'DELETE' })
-          .then(function () { mostrarMensagem('🗑 Assinante removido.', 'ok'); carregarPlanos(); });
-      };
-      tdAcoes.appendChild(apagar);
+      var baseAcao = '/admin/assinantes/' + encodeURIComponent(a.id);
+      tdAcoes.appendChild(formAcaoNativo(baseAcao + '/renovar', '↻ +30 dias', 'secundario', ''));
+      tdAcoes.appendChild(document.createTextNode(' '));
+      tdAcoes.appendChild(formAcaoNativo(
+        baseAcao + '/' + (a.bloqueado ? 'desbloquear' : 'bloquear'),
+        a.bloqueado ? 'Desbloquear' : 'Bloquear',
+        a.bloqueado ? 'secundario' : 'perigo', ''));
+      tdAcoes.appendChild(document.createTextNode(' '));
+      tdAcoes.appendChild(formAcaoNativo(baseAcao + '/apagar', '🗑', 'perigo',
+        'Remover o assinante ' + a.nome + '? O código dele para de funcionar.'));
       tr.appendChild(tdAcoes);
       tbody.appendChild(tr);
     });
@@ -1108,21 +1276,6 @@ function carregarPlanos() {
     }
   }).catch(function () {});
 }
-document.getElementById('formAssinante').addEventListener('submit', function (e) {
-  e.preventDefault();
-  fetch('/api/admin/assinantes', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      nome: document.getElementById('assNome').value,
-      contato: document.getElementById('assContato').value,
-    }),
-  }).then(function (r) { return r.json().then(function (d) {
-    if (!r.ok) throw new Error(d.erro || ('código ' + r.status));
-    mostrarMensagem('✅ Assinante criado! Código de acesso: ' + d.assinante.codigo +
-      ' (vale até ' + fmtData(d.assinante.vencimento) + '). Passe esse código pra pessoa colar no app.', 'ok');
-    e.target.reset(); carregarPlanos();
-  }); }).catch(function (err) { mostrarMensagem('❌ ' + err.message, 'erro'); });
-});
 carregarLista();
 carregarPlanos();
 </script></body></html>`;
@@ -1206,54 +1359,28 @@ const servidor = http.createServer(async (req, res) => {
 
     if (caminho === '/api/admin/assinantes' && req.method === 'POST') {
       if (!estaAutenticado(req)) return erroJson(res, 401, 'Não autorizado.');
-      const dados = await lerJsonOuForm(req);
-      const nome = String(dados.nome || '').trim();
-      if (!nome) return erroJson(res, 400, 'Informe o nome do assinante.');
-      const dias = inteiroOuPadrao(dados.dias, 30);
-      const ativar = dados.ativar !== false && dados.ativar !== 'false';
-      const assinante = {
-        id: crypto.randomUUID(),
-        nome: nome.slice(0, 120),
-        contato: String(dados.contato || '').trim().slice(0, 120),
-        codigo: gerarCodigoAcesso(),
-        bloqueado: false,
-        vencimento: ativar
-          ? new Date(Date.now() + dias * 24 * 60 * 60 * 1000).toISOString() : null,
-        criadoEm: new Date().toISOString(),
-      };
-      planos.assinantes.push(assinante);
-      await salvarPlanos();
-      return enviarJson(res, 201, { ok: true, assinante: assinantePublico(assinante) });
+      try {
+        const assinante = await criarAssinante(await lerJsonOuForm(req));
+        return enviarJson(res, 201, { ok: true, assinante: assinantePublico(assinante) });
+      } catch (e) {
+        return erroJson(res, e.status || 500, e.message);
+      }
     }
 
     let mAss = /^\/api\/admin\/assinantes\/([a-zA-Z0-9-]+)(?:\/(renovar|ativar|bloquear|desbloquear))?$/.exec(caminho);
     if (mAss && (req.method === 'POST' || req.method === 'DELETE')) {
       if (!estaAutenticado(req)) return erroJson(res, 401, 'Não autorizado.');
-      const indice = planos.assinantes.findIndex((a) => a.id === mAss[1]);
-      if (indice < 0) return erroJson(res, 404, 'Assinante não encontrado.');
-      const assinante = planos.assinantes[indice];
-      if (req.method === 'DELETE' && !mAss[2]) {
-        planos.assinantes.splice(indice, 1);
-        await salvarPlanos();
-        return enviarJson(res, 200, { ok: true, removido: assinantePublico(assinante) });
+      try {
+        const acao = req.method === 'DELETE' && !mAss[2] ? 'apagar' : mAss[2];
+        if (!acao) return erroJson(res, 400, 'Ação inválida.');
+        const dados = await lerJsonOuForm(req).catch(() => ({}));
+        const r = await aplicarAcaoAssinante(mAss[1], acao, dados);
+        return enviarJson(res, 200, r.removido
+          ? { ok: true, removido: assinantePublico(r.assinante) }
+          : { ok: true, assinante: assinantePublico(r.assinante) });
+      } catch (e) {
+        return erroJson(res, e.status || 500, e.message);
       }
-      const dados = await lerJsonOuForm(req).catch(() => ({}));
-      const dias = inteiroOuPadrao(dados.dias, 30);
-      if (mAss[2] === 'renovar' || mAss[2] === 'ativar') {
-        const base = Math.max(Date.now(),
-          assinante.vencimento ? new Date(assinante.vencimento).getTime() : 0);
-        assinante.vencimento =
-          new Date(base + dias * 24 * 60 * 60 * 1000).toISOString();
-        assinante.bloqueado = false;
-      } else if (mAss[2] === 'bloquear') {
-        assinante.bloqueado = true;
-      } else if (mAss[2] === 'desbloquear') {
-        assinante.bloqueado = false;
-      } else {
-        return erroJson(res, 400, 'Ação inválida.');
-      }
-      await salvarPlanos();
-      return enviarJson(res, 200, { ok: true, assinante: assinantePublico(assinante) });
     }
 
     if (caminho === '/admin' && req.method === 'GET') {
@@ -1261,7 +1388,12 @@ const servidor = http.createServer(async (req, res) => {
         const caiu = url.searchParams.get('upload') === 'sessao'
           ? 'Sua sessão caiu e o envio não foi feito. Entre com a senha e envie de novo.'
           : (url.searchParams.get('plano') === 'sessao'
-            ? 'Sua sessão caiu. Entre com a senha e salve o plano de novo.' : '');
+            ? 'Sua sessão caiu. Entre com a senha e salve o plano de novo.'
+            : (url.searchParams.get('assinante') === 'sessao'
+              ? 'Sua sessão caiu e o assinante não foi cadastrado. Entre com a senha e cadastre de novo.'
+              : (url.searchParams.get('catalogo') === 'sessao'
+                ? 'Sua sessão caiu e nada foi apagado. Entre com a senha e tente de novo.'
+                : '')));
         return enviarHtml(res, 200, paginaLogin(caiu));
       }
       const avisoPlano = url.searchParams.get('plano') === 'salvo'
@@ -1281,7 +1413,34 @@ const servidor = http.createServer(async (req, res) => {
             ? '<p class="erro">❌ Sua sessão caiu e o envio não foi feito. ' +
               'Envie de novo.</p>'
             : ''));
-      return enviarHtml(res, 200, paginaAdmin(avisoPlano, avisoUpload));
+      const qAss = url.searchParams.get('assinante');
+      const avisoAssinante = qAss === 'ok'
+        ? '<p class="ok">✅ Assinante criado! Código de acesso: <strong>' +
+          escaparHtml(url.searchParams.get('codigo') || '') + '</strong>' +
+          (url.searchParams.get('vencimento')
+            ? ' (vale até ' + escaparHtml(url.searchParams.get('vencimento')) + ')' : '') +
+          '. Passe esse código pra pessoa colar no app.</p>'
+        : (qAss === 'acao'
+          ? '<p class="ok">' + escaparHtml(url.searchParams.get('msg') || 'Feito!') + '</p>'
+          : (qAss === 'erro'
+            ? '<p class="erro">❌ ' +
+              escaparHtml(url.searchParams.get('msg') || 'Erro ao cadastrar.') + '</p>'
+            : (qAss === 'sessao'
+              ? '<p class="erro">❌ Sua sessão caiu e o assinante não foi ' +
+                'cadastrado. Entre com a senha e cadastre de novo.</p>'
+              : '')));
+      const qCat = url.searchParams.get('catalogo');
+      const avisoCatalogo = qCat === 'ok'
+        ? '<p class="ok">' + escaparHtml(url.searchParams.get('msg') || 'Apagado.') + '</p>'
+        : (qCat === 'erro'
+          ? '<p class="erro">❌ ' +
+            escaparHtml(url.searchParams.get('msg') || 'Erro ao apagar.') + '</p>'
+          : (qCat === 'sessao'
+            ? '<p class="erro">❌ Sua sessão caiu e nada foi apagado. ' +
+              'Entre com a senha e tente de novo.</p>'
+            : ''));
+      return enviarHtml(res, 200,
+        paginaAdmin(avisoPlano, avisoUpload, avisoAssinante, avisoCatalogo));
     }
 
     // Salvamento nativo do formulário do plano (reserva se o JS não rodar):
@@ -1300,6 +1459,70 @@ const servidor = http.createServer(async (req, res) => {
       await salvarPlanos();
       res.writeHead(302, { Location: '/admin?plano=salvo#plano' });
       return res.end();
+    }
+
+    // Cadastro nativo de assinante (reserva se o JS não rodar): cria e
+    // volta para a seção mostrando o código logo abaixo do botão.
+    if (caminho === '/admin/assinantes' && req.method === 'POST') {
+      if (!estaAutenticado(req)) {
+        res.writeHead(302, { Location: '/admin?assinante=sessao#assinantes' });
+        return res.end();
+      }
+      try {
+        const assinante = await criarAssinante(await lerJsonOuForm(req));
+        res.writeHead(302, {
+          Location: '/admin?assinante=ok&codigo=' +
+            encodeURIComponent(assinante.codigo) + '&vencimento=' +
+            encodeURIComponent(formatarDataBR(assinante.vencimento)) + '#assinantes',
+        });
+      } catch (e) {
+        res.writeHead(302, {
+          Location: '/admin?assinante=erro&msg=' +
+            encodeURIComponent(e.message) + '#assinantes',
+        });
+      }
+      return res.end();
+    }
+
+    // Ações nativas do assinante (renovar/bloquear/desbloquear/apagar):
+    // formulários da tabela, sem depender de JS.
+    const mAssNativo =
+      /^\/admin\/assinantes\/([a-zA-Z0-9-]+)\/(renovar|ativar|bloquear|desbloquear|apagar)$/
+        .exec(caminho);
+    if (mAssNativo && req.method === 'POST') {
+      if (!estaAutenticado(req)) {
+        res.writeHead(302, { Location: '/admin?assinante=sessao#assinantes' });
+        return res.end();
+      }
+      try {
+        const dados = await lerJsonOuForm(req).catch(() => ({}));
+        const r = await aplicarAcaoAssinante(mAssNativo[1], mAssNativo[2], dados);
+        const a = r.assinante;
+        const msg = r.removido
+          ? '🗑 Assinante ' + a.nome + ' removido.'
+          : (mAssNativo[2] === 'bloquear'
+            ? '⛔ ' + a.nome + ' bloqueado.'
+            : (mAssNativo[2] === 'desbloquear'
+              ? '✅ ' + a.nome + ' desbloqueado.'
+              : '✅ Assinatura de ' + a.nome + ' renovada por 30 dias (vale até ' +
+                formatarDataBR(a.vencimento) + ').'));
+        res.writeHead(302, {
+          Location: '/admin?assinante=acao&msg=' +
+            encodeURIComponent(msg) + '#assinantes',
+        });
+      } catch (e) {
+        res.writeHead(302, {
+          Location: '/admin?assinante=erro&msg=' +
+            encodeURIComponent(e.message) + '#assinantes',
+        });
+      }
+      return res.end();
+    }
+
+    // Apagar item do catálogo pelo formulário nativo da tabela.
+    const mItemNativo = /^\/admin\/item\/([a-zA-Z0-9-]+)\/apagar$/.exec(caminho);
+    if (mItemNativo && req.method === 'POST') {
+      return await tratarExcluir(req, res, mItemNativo[1], true);
     }
 
     if (caminho === '/admin/login' && req.method === 'POST') {
