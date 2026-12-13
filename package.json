@@ -1,0 +1,1 @@
+{"description":"TH Filmes e Séries online — servidor de catálogo, streaming e download (Node.js puro, sem dependências)","engines":{"node":">=18"},"main":"server.js","name":"th-filmes-online","scripts":{"start":"node server.js"},"version":"1.0.0"}

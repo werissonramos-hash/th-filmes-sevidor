@@ -1,0 +1,912 @@
+'use strict';
+/*
+ * TH Filmes e Séries — servidor online
+ * Node.js puro, sem dependências externas (só módulos nativos).
+ *
+ * Como rodar:  node server.js
+ * Variáveis de ambiente:
+ *   PORT            porta do servidor (padrão: 3000)
+ *   ADMIN_PASSWORD  senha da área /admin (se não definir, usa o padrão
+ *                   documentado no README e avisa no log — troque!)
+ *   DATA_DIR        pasta dos dados (padrão: ./data ao lado deste arquivo)
+ */
+const http = require('node:http');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { URL } = require('node:url');
+
+// ---------------------------------------------------------------- config
+const PORT = parseInt(process.env.PORT, 10) || 3000;
+const SENHA_PADRAO = 'admin123';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || SENHA_PADRAO;
+const USANDO_SENHA_PADRAO = !process.env.ADMIN_PASSWORD;
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.join(__dirname, 'data');
+const DIR_VIDEOS = path.join(DATA_DIR, 'videos');
+const DIR_CAPAS = path.join(DATA_DIR, 'capas');
+const DIR_TMP = path.join(DATA_DIR, 'tmp');
+const ARQUIVO_CATALOGO = path.join(DATA_DIR, 'catalogo.json');
+const CATEGORIAS = ['filme', 'serie', 'anime'];
+const EXT_VIDEO = ['.mp4', '.m4v', '.webm', '.mov', '.mkv', '.avi'];
+const EXT_CAPA = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
+const MIME = {
+  '.mp4': 'video/mp4', '.m4v': 'video/x-m4v', '.webm': 'video/webm',
+  '.mov': 'video/quicktime', '.mkv': 'video/x-matroska', '.avi': 'video/x-msvideo',
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
+  '.webp': 'image/webp', '.gif': 'image/gif',
+};
+
+// ---------------------------------------------------------------- catálogo
+let catalogo = []; // itens internos (com nome dos arquivos em disco)
+let filaEscrita = Promise.resolve(); // serializa alterações no catálogo
+
+async function prepararPastas() {
+  await fsp.mkdir(DIR_VIDEOS, { recursive: true });
+  await fsp.mkdir(DIR_CAPAS, { recursive: true });
+  await fsp.mkdir(DIR_TMP, { recursive: true });
+  try {
+    const texto = await fsp.readFile(ARQUIVO_CATALOGO, 'utf8');
+    const dados = JSON.parse(texto);
+    catalogo = Array.isArray(dados) ? dados : (dados.itens || []);
+  } catch (e) {
+    if (e.code !== 'ENOENT') {
+      console.error('Aviso: não consegui ler catalogo.json (' + e.message + '). Começando vazio.');
+    }
+    catalogo = [];
+    await salvarCatalogo();
+  }
+}
+
+function salvarCatalogo() {
+  // Escrita atômica: grava num arquivo temporário e renomeia por cima.
+  const tarefa = filaEscrita.then(async () => {
+    const tmp = ARQUIVO_CATALOGO + '.tmp';
+    await fsp.writeFile(tmp, JSON.stringify(catalogo, null, 2), 'utf8');
+    await fsp.rename(tmp, ARQUIVO_CATALOGO);
+  });
+  filaEscrita = tarefa.catch(() => {});
+  return tarefa;
+}
+
+function itemPublico(item) {
+  return {
+    id: item.id,
+    titulo: item.titulo,
+    categoria: item.categoria,
+    temporada: item.temporada,
+    episodio: item.episodio,
+    genero: item.genero,
+    capa: item.arquivoCapa ? '/capa/' + item.id : null,
+    video: '/video/' + item.id,
+    capaUrl: item.arquivoCapa ? '/capa/' + item.id : null,
+    videoUrl: '/video/' + item.id,
+    downloadUrl: '/download/' + item.id,
+    tamanho: item.tamanho,
+    nomeOriginal: item.nomeOriginal,
+    criadoEm: item.criadoEm,
+  };
+}
+
+function catalogoOrdenado() {
+  return [...catalogo].sort((a, b) =>
+    String(a.titulo).localeCompare(String(b.titulo), 'pt-BR') ||
+    (a.temporada || 0) - (b.temporada || 0) ||
+    (a.episodio || 0) - (b.episodio || 0));
+}
+
+// ---------------------------------------------------------------- autenticação
+function senhaConfere(tentativa) {
+  const a = crypto.createHash('sha256').update(String(tentativa || '')).digest();
+  const b = crypto.createHash('sha256').update(ADMIN_PASSWORD).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+const SEGREDO_SESSAO = crypto.randomBytes(32); // sessões caem ao reiniciar
+function criarTokenSessao() {
+  const expira = Date.now() + 7 * 24 * 60 * 60 * 1000;
+  const assinatura = crypto.createHmac('sha256', SEGREDO_SESSAO)
+    .update(String(expira)).digest('hex');
+  return expira + '.' + assinatura;
+}
+function tokenValido(token) {
+  if (!token) return false;
+  const [expira, assinatura] = String(token).split('.');
+  if (!expira || !assinatura || Number(expira) < Date.now()) return false;
+  const esperado = crypto.createHmac('sha256', SEGREDO_SESSAO)
+    .update(String(expira)).digest('hex');
+  const a = Buffer.from(assinatura);
+  const b = Buffer.from(esperado);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function estaAutenticado(req) {
+  // 1) cookie de sessão do login em /admin
+  const cookies = String(req.headers.cookie || '');
+  for (const parte of cookies.split(';')) {
+    const [nome, ...resto] = parte.trim().split('=');
+    if (nome === 'th_admin' && tokenValido(decodeURIComponent(resto.join('=')))) return true;
+  }
+  // 2) HTTP Basic Auth (útil para curl/testes): usuário "admin", senha = ADMIN_PASSWORD
+  const auth = String(req.headers.authorization || '');
+  if (auth.startsWith('Basic ')) {
+    const decodificado = Buffer.from(auth.slice(6), 'base64').toString('utf8');
+    const sep = decodificado.indexOf(':');
+    if (sep >= 0 && decodificado.slice(0, sep) === 'admin' &&
+        senhaConfere(decodificado.slice(sep + 1))) return true;
+  }
+  return false;
+}
+
+// Limite simples de tentativas de login por IP
+const tentativasLogin = new Map();
+function loginBloqueado(ip) {
+  const reg = tentativasLogin.get(ip);
+  return reg && reg.falhas >= 10 && Date.now() - reg.primeira < 15 * 60 * 1000;
+}
+function registrarFalhaLogin(ip) {
+  const agora = Date.now();
+  const reg = tentativasLogin.get(ip);
+  if (!reg || agora - reg.primeira > 15 * 60 * 1000) {
+    tentativasLogin.set(ip, { falhas: 1, primeira: agora });
+  } else {
+    reg.falhas += 1;
+  }
+}
+
+// ---------------------------------------------------------------- respostas
+function enviarJson(res, status, objeto) {
+  const corpo = JSON.stringify(objeto);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(corpo),
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-store',
+  });
+  res.end(corpo);
+}
+function enviarHtml(res, status, html) {
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': Buffer.byteLength(html),
+    'Cache-Control': 'no-store',
+  });
+  res.end(html);
+}
+function erroJson(res, status, mensagem) {
+  enviarJson(res, status, { ok: false, erro: mensagem });
+}
+
+async function lerCorpoPequeno(req, limite = 64 * 1024) {
+  const partes = [];
+  let total = 0;
+  for await (const pedaco of req) {
+    total += pedaco.length;
+    if (total > limite) throw new Error('Corpo muito grande');
+    partes.push(pedaco);
+  }
+  return Buffer.concat(partes).toString('utf8');
+}
+
+function inteiroOuPadrao(valor, padrao) {
+  const n = parseInt(valor, 10);
+  return Number.isFinite(n) && n > 0 ? n : padrao;
+}
+
+// ---------------------------------------------------------------- upload multipart (sem dependências)
+// Parser em streaming: grava os arquivos em disco pedaço a pedaço, sem
+// carregar o vídeo inteiro na memória. Funciona com o formulário do
+// navegador e com curl -F.
+async function analisarMultipart(req, boundary) {
+  const delimitador = Buffer.from('--' + boundary);
+  const delimitadorCorpo = Buffer.from('\r\n--' + boundary);
+  const campos = {};
+  const arquivos = []; // { campo, nomeOriginal, tipo, caminhoTmp, tamanho }
+  let buf = Buffer.alloc(0);
+  let estado = 'preambulo'; // preambulo -> cabecalhos -> corpo -> fim
+  let atual = null; // parte sendo recebida
+
+  async function escreverAtual(dados) {
+    if (!dados.length || !atual) return;
+    atual.tamanho += dados.length;
+    if (atual.fluxo) {
+      if (!atual.fluxo.write(dados)) {
+        await new Promise((resolve) => atual.fluxo.once('drain', resolve));
+      }
+    } else {
+      if (atual.tamanho > 1024 * 1024) throw new Error('Campo de formulário muito grande');
+      atual.pedacos.push(dados);
+    }
+  }
+
+  async function fecharAtual() {
+    if (!atual) return;
+    if (atual.fluxo) {
+      await new Promise((resolve, reject) => {
+        atual.fluxo.end((e) => (e ? reject(e) : resolve()));
+      });
+      arquivos.push({
+        campo: atual.campo, nomeOriginal: atual.nomeOriginal,
+        tipo: atual.tipo, caminhoTmp: atual.caminhoTmp, tamanho: atual.tamanho,
+      });
+    } else {
+      campos[atual.campo] = Buffer.concat(atual.pedacos).toString('utf8');
+    }
+    atual = null;
+  }
+
+  function abrirParte(cabecalhosTexto) {
+    let campo = '';
+    let nomeOriginal = null;
+    let tipo = 'application/octet-stream';
+    for (const linha of cabecalhosTexto.split('\r\n')) {
+      const sep = linha.indexOf(':');
+      if (sep < 0) continue;
+      const nome = linha.slice(0, sep).trim().toLowerCase();
+      const valor = linha.slice(sep + 1).trim();
+      if (nome === 'content-disposition') {
+        const mNome = /name="([^"]*)"/.exec(valor);
+        const mArquivo = /filename="([^"]*)"/.exec(valor);
+        if (mNome) campo = mNome[1];
+        if (mArquivo) nomeOriginal = mArquivo[1];
+      } else if (nome === 'content-type') {
+        tipo = valor;
+      }
+    }
+    if (nomeOriginal) {
+      const caminhoTmp = path.join(DIR_TMP,
+        crypto.randomBytes(12).toString('hex') + '.part');
+      atual = {
+        campo, nomeOriginal, tipo, caminhoTmp, tamanho: 0,
+        fluxo: fs.createWriteStream(caminhoTmp), pedacos: null,
+      };
+    } else {
+      // campo de texto (ou arquivo vazio, quando o usuário não escolheu capa)
+      atual = { campo, nomeOriginal: null, tipo, tamanho: 0, fluxo: null, pedacos: [] };
+    }
+  }
+
+  try {
+    for await (const pedaco of req) {
+      buf = buf.length ? Buffer.concat([buf, pedaco]) : pedaco;
+      let avancou = true;
+      while (avancou && estado !== 'fim') {
+        avancou = false;
+        if (estado === 'preambulo') {
+          const idx = buf.indexOf(delimitador);
+          if (idx < 0) {
+            // guarda só o rabo que pode ser o começo do delimitador
+            buf = buf.subarray(Math.max(0, buf.length - delimitador.length));
+            break;
+          }
+          if (buf.length < idx + delimitador.length + 2) break; // espera mais dados
+          const depois = buf.subarray(idx + delimitador.length, idx + delimitador.length + 2);
+          buf = buf.subarray(idx + delimitador.length + 2);
+          estado = depois.toString() === '--' ? 'fim' : 'cabecalhos';
+          avancou = true;
+        } else if (estado === 'cabecalhos') {
+          const idx = buf.indexOf('\r\n\r\n');
+          if (idx < 0) {
+            if (buf.length > 64 * 1024) throw new Error('Cabeçalhos do upload muito grandes');
+            break;
+          }
+          abrirParte(buf.subarray(0, idx).toString('utf8'));
+          buf = buf.subarray(idx + 4);
+          estado = 'corpo';
+          avancou = true;
+        } else if (estado === 'corpo') {
+          const idx = buf.indexOf(delimitadorCorpo);
+          if (idx >= 0) {
+            if (buf.length < idx + delimitadorCorpo.length + 2) break; // espera os 2 bytes seguintes
+            await escreverAtual(buf.subarray(0, idx));
+            await fecharAtual();
+            const depois = buf.subarray(
+              idx + delimitadorCorpo.length, idx + delimitadorCorpo.length + 2);
+            buf = buf.subarray(idx + delimitadorCorpo.length + 2);
+            estado = depois.toString() === '--' ? 'fim' : 'cabecalhos';
+            avancou = true;
+          } else {
+            // grava tudo menos o rabo que pode ser início do delimitador
+            const seguro = buf.length - (delimitadorCorpo.length - 1);
+            if (seguro > 0) {
+              await escreverAtual(buf.subarray(0, seguro));
+              buf = buf.subarray(seguro);
+            }
+            break;
+          }
+        }
+      }
+    }
+  } catch (e) {
+    if (atual && atual.fluxo) atual.fluxo.destroy();
+    for (const arq of arquivos) await fsp.unlink(arq.caminhoTmp).catch(() => {});
+    if (atual && atual.caminhoTmp) await fsp.unlink(atual.caminhoTmp).catch(() => {});
+    throw e;
+  }
+  if (estado !== 'fim') {
+    for (const arq of arquivos) await fsp.unlink(arq.caminhoTmp).catch(() => {});
+    throw new Error('Upload incompleto ou inválido (multipart mal formado)');
+  }
+  return { campos, arquivos };
+}
+
+async function tratarUpload(req, res) {
+  if (!estaAutenticado(req)) {
+    req.resume();
+    return erroJson(res, 401, 'Não autorizado. Faça login em /admin.');
+  }
+  const tipoConteudo = String(req.headers['content-type'] || '');
+  const m = /multipart\/form-data\s*;\s*boundary=(.+)$/i.exec(tipoConteudo);
+  if (!m) return erroJson(res, 400, 'Envie o formulário como multipart/form-data.');
+  const boundary = m[1].trim().replace(/^"|"$/g, '');
+
+  let resultado;
+  try {
+    resultado = await analisarMultipart(req, boundary);
+  } catch (e) {
+    return erroJson(res, 400, 'Falha no upload: ' + e.message);
+  }
+  const { campos, arquivos } = resultado;
+  const limparTemporarios = async () => {
+    for (const arq of arquivos) await fsp.unlink(arq.caminhoTmp).catch(() => {});
+  };
+
+  const titulo = String(campos.titulo || '').trim();
+  const categoria = String(campos.categoria || 'filme').trim().toLowerCase();
+  const genero = String(campos.genero || '').trim();
+  const temporada = inteiroOuPadrao(campos.temporada, 1);
+  const episodioInicial = inteiroOuPadrao(
+    campos.episodioInicial || campos.episodio, 1);
+
+  const videos = arquivos.filter((a) =>
+    ['videos', 'video', 'arquivos'].includes(a.campo) && a.tamanho > 0);
+  const capa = arquivos.find((a) => a.campo === 'capa' && a.tamanho > 0) || null;
+
+  if (!titulo) { await limparTemporarios(); return erroJson(res, 400, 'Informe o título.'); }
+  if (!CATEGORIAS.includes(categoria)) {
+    await limparTemporarios();
+    return erroJson(res, 400, 'Categoria inválida. Use filme, serie ou anime.');
+  }
+  if (!videos.length) {
+    await limparTemporarios();
+    return erroJson(res, 400, 'Selecione pelo menos um arquivo de vídeo.');
+  }
+  for (const v of videos) {
+    const ext = path.extname(v.nomeOriginal).toLowerCase();
+    if (!EXT_VIDEO.includes(ext)) {
+      await limparTemporarios();
+      return erroJson(res, 400,
+        'Formato de vídeo não aceito: ' + v.nomeOriginal +
+        '. Use ' + EXT_VIDEO.join(', ') + '.');
+    }
+  }
+  if (capa && !EXT_CAPA.includes(path.extname(capa.nomeOriginal).toLowerCase())) {
+    await limparTemporarios();
+    return erroJson(res, 400, 'Formato de capa não aceito. Use jpg, png, webp ou gif.');
+  }
+
+  // Move os temporários para o lugar definitivo e monta os itens.
+  const criados = [];
+  const arquivosMovidos = [];
+  try {
+    let arquivoCapa = null;
+    if (capa) {
+      arquivoCapa = crypto.randomBytes(10).toString('hex') +
+        path.extname(capa.nomeOriginal).toLowerCase();
+      const destino = path.join(DIR_CAPAS, arquivoCapa);
+      await fsp.rename(capa.caminhoTmp, destino);
+      arquivosMovidos.push(destino);
+    }
+    for (let i = 0; i < videos.length; i++) {
+      const v = videos[i];
+      const id = crypto.randomUUID();
+      const ext = path.extname(v.nomeOriginal).toLowerCase();
+      const arquivoVideo = id + ext;
+      const destino = path.join(DIR_VIDEOS, arquivoVideo);
+      await fsp.rename(v.caminhoTmp, destino);
+      arquivosMovidos.push(destino);
+      criados.push({
+        id,
+        titulo,
+        categoria,
+        temporada: categoria === 'filme' ? null : temporada,
+        episodio: categoria === 'filme' ? null : episodioInicial + i,
+        genero,
+        arquivoVideo,
+        arquivoCapa,
+        tamanho: v.tamanho,
+        nomeOriginal: path.basename(v.nomeOriginal),
+        criadoEm: new Date().toISOString(),
+      });
+    }
+  } catch (e) {
+    for (const caminho of arquivosMovidos) await fsp.unlink(caminho).catch(() => {});
+    await limparTemporarios();
+    return erroJson(res, 500, 'Erro ao salvar os arquivos: ' + e.message);
+  }
+
+  catalogo.push(...criados);
+  await salvarCatalogo();
+  console.log('Upload: "' + titulo + '" (' + categoria + ') — ' +
+    criados.length + ' arquivo(s).');
+  enviarJson(res, 201, { ok: true, itens: criados.map(itemPublico) });
+}
+
+async function tratarExcluir(req, res, id) {
+  if (!estaAutenticado(req)) return erroJson(res, 401, 'Não autorizado.');
+  const indice = catalogo.findIndex((i) => i.id === id);
+  if (indice < 0) return erroJson(res, 404, 'Item não encontrado.');
+  const [item] = catalogo.splice(indice, 1);
+  await salvarCatalogo();
+  await fsp.unlink(path.join(DIR_VIDEOS, path.basename(item.arquivoVideo))).catch(() => {});
+  // Só apaga a capa se nenhum outro item usa a mesma capa.
+  if (item.arquivoCapa &&
+      !catalogo.some((i) => i.arquivoCapa === item.arquivoCapa)) {
+    await fsp.unlink(path.join(DIR_CAPAS, path.basename(item.arquivoCapa))).catch(() => {});
+  }
+  enviarJson(res, 200, { ok: true, excluido: itemPublico(item) });
+}
+
+// ---------------------------------------------------------------- servir arquivos (streaming com Range)
+function servirArquivo(req, res, caminho, opcoes = {}) {
+  fs.stat(caminho, (erroStat, stats) => {
+    if (erroStat || !stats.isFile()) return erroJson(res, 404, 'Arquivo não encontrado.');
+    const tamanho = stats.size;
+    const tipo = MIME[path.extname(caminho).toLowerCase()] || 'application/octet-stream';
+    const cabecalhos = {
+      'Content-Type': tipo,
+      'Accept-Ranges': 'bytes',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': opcoes.cache || 'public, max-age=3600',
+    };
+    if (opcoes.nomeDownload) {
+      // filename simples em ASCII (compatibilidade) + filename* em UTF-8 (acentos)
+      const simples = opcoes.nomeDownload
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/["\\]/g, '').replace(/[^\x20-\x7e]/g, '_');
+      cabecalhos['Content-Disposition'] =
+        'attachment; filename="' + simples +
+        '"; filename*=UTF-8\'\'' + encodeURIComponent(opcoes.nomeDownload);
+    }
+
+    let inicio = 0;
+    let fim = tamanho - 1;
+    let parcial = false;
+    const range = req.headers.range;
+    if (range) {
+      const m = /^bytes=(\d*)-(\d*)/.exec(String(range).trim());
+      if (m && (m[1] !== '' || m[2] !== '')) {
+        if (m[1] === '') {
+          // sufixo: últimos N bytes
+          const n = parseInt(m[2], 10);
+          if (n > 0) { inicio = Math.max(0, tamanho - n); parcial = true; }
+        } else {
+          inicio = parseInt(m[1], 10);
+          fim = m[2] === '' ? tamanho - 1 : Math.min(parseInt(m[2], 10), tamanho - 1);
+          parcial = true;
+        }
+        if (parcial && (inicio >= tamanho || fim < inicio)) {
+          res.writeHead(416, {
+            'Content-Range': 'bytes */' + tamanho,
+            'Access-Control-Allow-Origin': '*',
+          });
+          return res.end();
+        }
+      }
+    }
+
+    cabecalhos['Content-Length'] = fim - inicio + 1;
+    if (parcial) cabecalhos['Content-Range'] = 'bytes ' + inicio + '-' + fim + '/' + tamanho;
+    res.writeHead(parcial ? 206 : 200, cabecalhos);
+    if (req.method === 'HEAD') return res.end();
+    const fluxo = fs.createReadStream(caminho, { start: inicio, end: fim });
+    fluxo.on('error', () => res.destroy());
+    req.on('close', () => fluxo.destroy());
+    fluxo.pipe(res);
+  });
+}
+
+function buscarItem(id) {
+  if (!/^[a-zA-Z0-9-]+$/.test(id)) return null;
+  return catalogo.find((i) => i.id === id) || null;
+}
+
+function nomeParaDownload(item) {
+  const ext = path.extname(item.arquivoVideo);
+  let nome = item.titulo;
+  if (item.temporada && item.episodio) {
+    nome += ' - T' + String(item.temporada).padStart(2, '0') +
+            'E' + String(item.episodio).padStart(2, '0');
+  }
+  return nome + ext;
+}
+
+// ---------------------------------------------------------------- páginas
+const ESTILO = `
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, Arial, sans-serif; background:#101418; color:#eef2f5; }
+  header { padding:20px; background:#161d24; border-bottom:1px solid #26313c; }
+  header h1 { margin:0; font-size:24px; }
+  header p { margin:6px 0 0; color:#9fb0bd; }
+  main { max-width:1100px; margin:0 auto; padding:20px; }
+  .filtros { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:18px; }
+  input, select, button { font:inherit; border-radius:8px; border:1px solid #33424f;
+    background:#1a232c; color:#eef2f5; padding:10px 12px; }
+  button { background:#1f7a4d; border-color:#1f7a4d; cursor:pointer; font-weight:600; }
+  button.secundario { background:#26313c; border-color:#33424f; }
+  button.perigo { background:#8c2b2b; border-color:#8c2b2b; padding:6px 10px; }
+  .grade { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:16px; }
+  .cartao { background:#161d24; border:1px solid #26313c; border-radius:12px; overflow:hidden; }
+  .cartao img, .sem-capa { width:100%; aspect-ratio:2/3; object-fit:cover; display:block;
+    background:#22303c; }
+  .sem-capa { display:flex; align-items:center; justify-content:center; font-size:44px; }
+  .cartao .info { padding:12px; }
+  .cartao h3 { margin:0 0 6px; font-size:16px; }
+  .meta { color:#9fb0bd; font-size:13px; margin:0 0 10px; }
+  .acoes { display:flex; gap:8px; }
+  .acoes a, .acoes button { flex:1; text-align:center; text-decoration:none;
+    background:#26313c; color:#eef2f5; border-radius:8px; padding:8px; border:1px solid #33424f; }
+  video { width:100%; max-height:70vh; background:#000; border-radius:12px; margin-bottom:18px; }
+  form .campo { margin-bottom:14px; }
+  label { display:block; margin-bottom:6px; color:#c7d3dd; font-size:14px; }
+  form input, form select { width:100%; }
+  .linha { display:flex; gap:12px; } .linha .campo { flex:1; }
+  .aviso { background:#3a2f14; border:1px solid #8a6d1f; padding:12px; border-radius:8px; }
+  .ok { background:#14351f; border:1px solid #1f7a4d; padding:12px; border-radius:8px; }
+  .erro { background:#3a1717; border:1px solid #8c2b2b; padding:12px; border-radius:8px; }
+  progress { width:100%; height:18px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  td, th { padding:8px; border-bottom:1px solid #26313c; text-align:left; }
+  .oculto { display:none; }
+`;
+
+function paginaInicial() {
+  return `<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TH Filmes e Séries</title><style>${ESTILO}</style></head>
+<body>
+<header><h1>🎬 TH Filmes e Séries</h1><p>Catálogo online</p></header>
+<main>
+  <video id="player" controls class="oculto"></video>
+  <div class="filtros">
+    <input id="busca" type="search" placeholder="Buscar pelo título ou gênero..." style="flex:1;min-width:200px">
+    <select id="categoria">
+      <option value="">Tudo</option><option value="filme">Filmes</option>
+      <option value="serie">Séries</option><option value="anime">Animes</option>
+    </select>
+  </div>
+  <div id="grade" class="grade"></div>
+  <p id="vazio" class="oculto">Nenhum título encontrado. Suba vídeos em <a href="/admin" style="color:#7fd6a8">/admin</a>.</p>
+</main>
+<script>
+var itens = [];
+function rotulo(item) {
+  var partes = [];
+  if (item.categoria === 'filme') partes.push('Filme');
+  if (item.categoria === 'serie') partes.push('Série');
+  if (item.categoria === 'anime') partes.push('Anime');
+  if (item.temporada) partes.push('Temporada ' + item.temporada);
+  if (item.episodio) partes.push('Episódio ' + item.episodio);
+  if (item.genero) partes.push(item.genero);
+  return partes.join(' · ');
+}
+function desenhar() {
+  var busca = document.getElementById('busca').value.toLowerCase();
+  var cat = document.getElementById('categoria').value;
+  var grade = document.getElementById('grade');
+  grade.innerHTML = '';
+  var visiveis = 0;
+  itens.forEach(function (item) {
+    if (cat && item.categoria !== cat) return;
+    if (busca && (item.titulo + ' ' + item.genero).toLowerCase().indexOf(busca) < 0) return;
+    visiveis++;
+    var cartao = document.createElement('div'); cartao.className = 'cartao';
+    if (item.capa) {
+      var img = document.createElement('img'); img.src = item.capa; img.alt = item.titulo;
+      cartao.appendChild(img);
+    } else {
+      var sem = document.createElement('div'); sem.className = 'sem-capa'; sem.textContent = '🎬';
+      cartao.appendChild(sem);
+    }
+    var info = document.createElement('div'); info.className = 'info';
+    var h = document.createElement('h3'); h.textContent = item.titulo;
+    var meta = document.createElement('p'); meta.className = 'meta'; meta.textContent = rotulo(item);
+    var acoes = document.createElement('div'); acoes.className = 'acoes';
+    var assistir = document.createElement('button'); assistir.textContent = '▶ Assistir';
+    assistir.onclick = function () {
+      var player = document.getElementById('player');
+      player.src = item.video; player.classList.remove('oculto');
+      player.play(); player.scrollIntoView({ behavior: 'smooth' });
+    };
+    var baixar = document.createElement('a'); baixar.href = item.downloadUrl;
+    baixar.textContent = '⬇ Baixar';
+    acoes.appendChild(assistir); acoes.appendChild(baixar);
+    info.appendChild(h); info.appendChild(meta); info.appendChild(acoes);
+    cartao.appendChild(info); grade.appendChild(cartao);
+  });
+  document.getElementById('vazio').classList.toggle('oculto', visiveis > 0);
+}
+document.getElementById('busca').addEventListener('input', desenhar);
+document.getElementById('categoria').addEventListener('change', desenhar);
+fetch('/api/catalogo').then(function (r) { return r.json(); }).then(function (dados) {
+  itens = dados.itens || []; desenhar();
+});
+</script></body></html>`;
+}
+
+function paginaLogin(erro) {
+  return `<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin — TH Filmes e Séries</title><style>${ESTILO}</style></head>
+<body>
+<header><h1>🔐 Área do administrador</h1><p>Digite a senha para subir filmes e séries.</p></header>
+<main style="max-width:420px">
+  ${erro ? '<p class="erro">' + erro + '</p>' : ''}
+  <form method="post" action="/admin/login">
+    <div class="campo"><label for="senha">Senha de admin</label>
+    <input id="senha" name="senha" type="password" required autofocus></div>
+    <button type="submit" style="width:100%">Entrar</button>
+  </form>
+</main></body></html>`;
+}
+
+function paginaAdmin() {
+  return `<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin — TH Filmes e Séries</title><style>${ESTILO}</style></head>
+<body>
+<header><h1>⬆ Subir filmes e séries</h1>
+<p><a href="/" style="color:#7fd6a8">Ver catálogo</a> ·
+<a href="/admin/logout" style="color:#7fd6a8">Sair</a></p></header>
+<main style="max-width:760px">
+  ${USANDO_SENHA_PADRAO
+    ? '<p class="aviso">⚠️ A variável ADMIN_PASSWORD não está definida: a senha é a padrão ' +
+      '(veja o README). Defina uma senha sua antes de colocar no ar!</p>'
+    : ''}
+  <div id="mensagem"></div>
+  <form id="formUpload">
+    <div class="campo"><label for="titulo">Título *</label>
+      <input id="titulo" name="titulo" required placeholder="Ex.: Minha Série Favorita"></div>
+    <div class="linha">
+      <div class="campo"><label for="categoria">Categoria *</label>
+        <select id="categoria" name="categoria">
+          <option value="filme">Filme</option>
+          <option value="serie">Série</option>
+          <option value="anime">Anime</option>
+        </select></div>
+      <div class="campo"><label for="genero">Gênero</label>
+        <input id="genero" name="genero" placeholder="Ex.: Ação, Drama"></div>
+    </div>
+    <div class="linha" id="linhaEpisodio">
+      <div class="campo"><label for="temporada">Temporada</label>
+        <input id="temporada" name="temporada" type="number" min="1" value="1"></div>
+      <div class="campo"><label for="episodioInicial">Episódio inicial</label>
+        <input id="episodioInicial" name="episodioInicial" type="number" min="1" value="1">
+        <small style="color:#9fb0bd">Se subir vários arquivos, os episódios são numerados em sequência a partir deste número, na ordem escolhida.</small></div>
+    </div>
+    <div class="campo"><label for="videos">Vídeo(s) * (pode selecionar vários de uma vez)</label>
+      <input id="videos" name="videos" type="file" accept="video/*,.mkv,.avi" multiple required></div>
+    <div class="campo"><label for="capa">Capa (opcional, imagem)</label>
+      <input id="capa" name="capa" type="file" accept="image/*"></div>
+    <progress id="progresso" value="0" max="100" class="oculto"></progress>
+    <p id="progressoTexto" class="meta"></p>
+    <button type="submit" id="botaoEnviar" style="width:100%">Enviar</button>
+  </form>
+
+  <h2 style="margin-top:36px">No catálogo</h2>
+  <div style="overflow-x:auto"><table>
+    <thead><tr><th>Título</th><th>Categoria</th><th>Temp./Ep.</th><th>Tamanho</th><th></th></tr></thead>
+    <tbody id="lista"></tbody>
+  </table></div>
+</main>
+<script>
+function mostrarMensagem(texto, classe) {
+  var div = document.getElementById('mensagem');
+  div.innerHTML = '';
+  var p = document.createElement('p'); p.className = classe; p.textContent = texto;
+  div.appendChild(p);
+}
+function formatarTamanho(bytes) {
+  if (bytes > 1024 * 1024 * 1024) return (bytes / 1073741824).toFixed(2) + ' GB';
+  if (bytes > 1024 * 1024) return (bytes / 1048576).toFixed(1) + ' MB';
+  return Math.round(bytes / 1024) + ' KB';
+}
+function carregarLista() {
+  fetch('/api/catalogo').then(function (r) { return r.json(); }).then(function (dados) {
+    var tbody = document.getElementById('lista');
+    tbody.innerHTML = '';
+    (dados.itens || []).forEach(function (item) {
+      var tr = document.createElement('tr');
+      [item.titulo, item.categoria,
+       item.temporada ? ('T' + item.temporada + ' E' + item.episodio) : '—',
+       formatarTamanho(item.tamanho)].forEach(function (texto) {
+        var td = document.createElement('td'); td.textContent = texto; tr.appendChild(td);
+      });
+      var tdAcao = document.createElement('td');
+      var botao = document.createElement('button');
+      botao.className = 'perigo'; botao.textContent = 'Excluir';
+      botao.onclick = function () {
+        if (!confirm('Excluir "' + item.titulo + '"?')) return;
+        fetch('/api/item/' + item.id, { method: 'DELETE' })
+          .then(function () { carregarLista(); });
+      };
+      tdAcao.appendChild(botao); tr.appendChild(tdAcao);
+      tbody.appendChild(tr);
+    });
+  });
+}
+document.getElementById('categoria').addEventListener('change', function (e) {
+  document.getElementById('linhaEpisodio').style.display =
+    e.target.value === 'filme' ? 'none' : 'flex';
+});
+document.getElementById('formUpload').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var dados = new FormData(e.target);
+  var xhr = new XMLHttpRequest();
+  var barra = document.getElementById('progresso');
+  var texto = document.getElementById('progressoTexto');
+  var botao = document.getElementById('botaoEnviar');
+  barra.classList.remove('oculto'); barra.value = 0;
+  botao.disabled = true; botao.textContent = 'Enviando... não feche esta página';
+  xhr.upload.onprogress = function (ev) {
+    if (ev.lengthComputable) {
+      var pct = Math.round(ev.loaded / ev.total * 100);
+      barra.value = pct;
+      texto.textContent = pct + '% (' + formatarTamanho(ev.loaded) +
+        ' de ' + formatarTamanho(ev.total) + ')';
+    }
+  };
+  xhr.onload = function () {
+    botao.disabled = false; botao.textContent = 'Enviar';
+    barra.classList.add('oculto'); texto.textContent = '';
+    var resposta = {};
+    try { resposta = JSON.parse(xhr.responseText); } catch (err) {}
+    if (xhr.status >= 200 && xhr.status < 300) {
+      mostrarMensagem('✅ Enviado! ' + resposta.itens.length +
+        ' item(ns) adicionado(s) ao catálogo.', 'ok');
+      e.target.reset();
+      document.getElementById('temporada').value = 1;
+      document.getElementById('episodioInicial').value = 1;
+      carregarLista();
+    } else {
+      mostrarMensagem('❌ ' + (resposta.erro || 'Erro no envio (código ' + xhr.status + ').'), 'erro');
+    }
+  };
+  xhr.onerror = function () {
+    botao.disabled = false; botao.textContent = 'Enviar';
+    mostrarMensagem('❌ Falha de conexão durante o envio. Tente de novo.', 'erro');
+  };
+  xhr.open('POST', '/api/upload');
+  xhr.send(dados);
+});
+carregarLista();
+</script></body></html>`;
+}
+
+// ---------------------------------------------------------------- rotas
+const servidor = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    const caminho = url.pathname;
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Range, Content-Type, Authorization',
+        'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length',
+      });
+      return res.end();
+    }
+
+    if (caminho === '/' && req.method === 'GET') {
+      return enviarHtml(res, 200, paginaInicial());
+    }
+    if (caminho === '/health' && req.method === 'GET') {
+      return enviarJson(res, 200, { ok: true, itens: catalogo.length });
+    }
+
+    if (caminho === '/api/catalogo' && req.method === 'GET') {
+      let itens = catalogoOrdenado();
+      const categoria = url.searchParams.get('categoria');
+      const busca = (url.searchParams.get('busca') || '').toLowerCase();
+      if (categoria) itens = itens.filter((i) => i.categoria === categoria);
+      if (busca) {
+        itens = itens.filter((i) =>
+          (i.titulo + ' ' + i.genero).toLowerCase().includes(busca));
+      }
+      return enviarJson(res, 200, { total: itens.length, itens: itens.map(itemPublico) });
+    }
+
+    if (caminho === '/admin' && req.method === 'GET') {
+      return enviarHtml(res, 200,
+        estaAutenticado(req) ? paginaAdmin() : paginaLogin());
+    }
+
+    if (caminho === '/admin/login' && req.method === 'POST') {
+      const ip = req.socket.remoteAddress || '?';
+      if (loginBloqueado(ip)) {
+        return enviarHtml(res, 429,
+          paginaLogin('Muitas tentativas erradas. Espere 15 minutos e tente de novo.'));
+      }
+      const corpo = await lerCorpoPequeno(req);
+      let senha = '';
+      if (String(req.headers['content-type'] || '').includes('application/json')) {
+        try { senha = JSON.parse(corpo).senha || ''; } catch (e) { /* ignora */ }
+      } else {
+        senha = new URLSearchParams(corpo).get('senha') || '';
+      }
+      if (!senhaConfere(senha)) {
+        registrarFalhaLogin(ip);
+        return enviarHtml(res, 401, paginaLogin('Senha incorreta. Tente de novo.'));
+      }
+      const seguro = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+      res.writeHead(302, {
+        Location: '/admin',
+        'Set-Cookie': 'th_admin=' + encodeURIComponent(criarTokenSessao()) +
+          '; HttpOnly; SameSite=Lax; Path=/; Max-Age=' + (7 * 24 * 60 * 60) + seguro,
+      });
+      return res.end();
+    }
+
+    if (caminho === '/admin/logout') {
+      res.writeHead(302, {
+        Location: '/',
+        'Set-Cookie': 'th_admin=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0',
+      });
+      return res.end();
+    }
+
+    if (caminho === '/api/upload' && req.method === 'POST') {
+      return await tratarUpload(req, res);
+    }
+
+    let m = /^\/api\/item\/([a-zA-Z0-9-]+)$/.exec(caminho);
+    if (m && req.method === 'DELETE') return await tratarExcluir(req, res, m[1]);
+
+    m = /^\/(video|download|capa)\/([a-zA-Z0-9-]+)$/.exec(caminho);
+    if (m && (req.method === 'GET' || req.method === 'HEAD')) {
+      const item = buscarItem(m[2]);
+      if (!item) return erroJson(res, 404, 'Item não encontrado.');
+      if (m[1] === 'capa') {
+        if (!item.arquivoCapa) return erroJson(res, 404, 'Este item não tem capa.');
+        return servirArquivo(req, res,
+          path.join(DIR_CAPAS, path.basename(item.arquivoCapa)),
+          { cache: 'public, max-age=86400' });
+      }
+      const caminhoVideo = path.join(DIR_VIDEOS, path.basename(item.arquivoVideo));
+      if (m[1] === 'download') {
+        return servirArquivo(req, res, caminhoVideo,
+          { nomeDownload: nomeParaDownload(item), cache: 'no-store' });
+      }
+      return servirArquivo(req, res, caminhoVideo, { cache: 'no-store' });
+    }
+
+    return erroJson(res, 404, 'Página não encontrada.');
+  } catch (e) {
+    console.error('Erro ao atender ' + req.method + ' ' + req.url + ':', e);
+    if (!res.headersSent) erroJson(res, 500, 'Erro interno do servidor.');
+    else res.destroy();
+  }
+});
+
+prepararPastas().then(() => {
+  servidor.listen(PORT, () => {
+    console.log('🎬 TH Filmes e Séries no ar na porta ' + PORT);
+    console.log('   Catálogo:  http://localhost:' + PORT + '/');
+    console.log('   Admin:     http://localhost:' + PORT + '/admin');
+    console.log('   Dados em:  ' + DATA_DIR);
+    if (USANDO_SENHA_PADRAO) {
+      console.log('⚠️  AVISO: ADMIN_PASSWORD não definida — usando a senha padrão "' +
+        SENHA_PADRAO + '". Defina ADMIN_PASSWORD com uma senha sua antes de colocar no ar!');
+    }
+  });
+}).catch((e) => {
+  console.error('Não consegui preparar a pasta de dados:', e);
+  process.exit(1);
+});
