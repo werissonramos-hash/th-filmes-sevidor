@@ -29,6 +29,7 @@ const DIR_VIDEOS = path.join(DATA_DIR, 'videos');
 const DIR_CAPAS = path.join(DATA_DIR, 'capas');
 const DIR_TMP = path.join(DATA_DIR, 'tmp');
 const ARQUIVO_CATALOGO = path.join(DATA_DIR, 'catalogo.json');
+const ARQUIVO_PLANOS = path.join(DATA_DIR, 'planos.json');
 const CATEGORIAS = ['filme', 'serie', 'anime'];
 const EXT_VIDEO = ['.mp4', '.m4v', '.webm', '.mov', '.mkv', '.avi'];
 const EXT_CAPA = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
@@ -42,6 +43,12 @@ const MIME = {
 // ---------------------------------------------------------------- catálogo
 let catalogo = []; // itens internos (com nome dos arquivos em disco)
 let filaEscrita = Promise.resolve(); // serializa alterações no catálogo
+// Planos com Pix manual: configurações + assinantes com código de acesso.
+let planos = {
+  config: { precoMensal: '', chavePix: '', recebedor: '', contato: '' },
+  assinantes: [],
+};
+let filaPlanos = Promise.resolve();
 
 async function prepararPastas() {
   await fsp.mkdir(DIR_VIDEOS, { recursive: true });
@@ -58,7 +65,94 @@ async function prepararPastas() {
     catalogo = [];
     await salvarCatalogo();
   }
+  try {
+    const texto = await fsp.readFile(ARQUIVO_PLANOS, 'utf8');
+    const dados = JSON.parse(texto);
+    if (dados && typeof dados === 'object') {
+      planos.config = Object.assign(planos.config, dados.config || {});
+      planos.assinantes = Array.isArray(dados.assinantes) ? dados.assinantes : [];
+    }
+  } catch (e) {
+    if (e.code !== 'ENOENT') {
+      console.error('Aviso: não consegui ler planos.json (' + e.message + '). Começando vazio.');
+    }
+    await salvarPlanos();
+  }
 }
+
+function salvarPlanos() {
+  const tarefa = filaPlanos.then(async () => {
+    const tmp = ARQUIVO_PLANOS + '.tmp';
+    await fsp.writeFile(tmp, JSON.stringify(planos, null, 2), 'utf8');
+    await fsp.rename(tmp, ARQUIVO_PLANOS);
+  });
+  filaPlanos = tarefa.catch(() => {});
+  return tarefa;
+}
+
+// ---------------------------------------------------------------- planos / assinantes (Pix manual)
+function configPlanoPublica() {
+  return {
+    precoMensal: planos.config.precoMensal || '',
+    chavePix: planos.config.chavePix || '',
+    recebedor: planos.config.recebedor || '',
+    contato: planos.config.contato || '',
+  };
+}
+function gerarCodigoAcesso() {
+  const alfabeto = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const parte = () => Array.from(crypto.randomBytes(4))
+    .map((b) => alfabeto[b % alfabeto.length]).join('');
+  let codigo;
+  do { codigo = 'TH-' + parte() + '-' + parte(); }
+  while (planos.assinantes.some((a) => a.codigo === codigo));
+  return codigo;
+}
+function statusAssinante(a) {
+  if (!a) return 'invalida';
+  if (a.bloqueado) return 'bloqueada';
+  if (!a.vencimento || new Date(a.vencimento).getTime() <= Date.now()) return 'vencida';
+  return 'ativa';
+}
+function assinantePublico(a) {
+  return {
+    id: a.id, nome: a.nome, contato: a.contato, codigo: a.codigo,
+    bloqueado: !!a.bloqueado, vencimento: a.vencimento || null,
+    status: statusAssinante(a), criadoEm: a.criadoEm,
+  };
+}
+function buscarAssinantePorCodigo(codigo) {
+  const c = String(codigo || '').trim().toUpperCase();
+  if (!c) return null;
+  return planos.assinantes.find((a) => String(a.codigo).toUpperCase() === c) || null;
+}
+function codigoDaRequisicao(req, url) {
+  return req.headers['x-access-code'] ||
+    (url && (url.searchParams.get('codigo') || url.searchParams.get('acesso'))) || '';
+}
+// Assistir/baixar online exige assinatura ativa; admin (logado/senha) é livre.
+function podeAssistirOnline(req, url) {
+  if (estaAutenticado(req)) return true;
+  const a = buscarAssinantePorCodigo(codigoDaRequisicao(req, url));
+  return !!a && statusAssinante(a) === 'ativa';
+}
+function negarSemAssinatura(res) {
+  return enviarJson(res, 403, {
+    ok: false, assinaturaNecessaria: true,
+    erro: 'Assinatura necessária para assistir/baixar online. ' +
+      'Pague o plano mensal via Pix e use seu código de acesso.',
+    plano: configPlanoPublica(),
+  });
+}
+async function lerJsonOuForm(req) {
+  const corpo = await lerCorpoPequeno(req);
+  if (!corpo) return {};
+  if (String(req.headers['content-type'] || '').includes('application/json')) {
+    try { return JSON.parse(corpo); } catch (e) { return {}; }
+  }
+  return Object.fromEntries(new URLSearchParams(corpo));
+}
+
 
 function salvarCatalogo() {
   // Escrita atômica: grava num arquivo temporário e renomeia por cima.
@@ -129,7 +223,10 @@ function estaAutenticado(req) {
     const [nome, ...resto] = parte.trim().split('=');
     if (nome === 'th_admin' && tokenValido(decodeURIComponent(resto.join('=')))) return true;
   }
-  // 2) HTTP Basic Auth (útil para curl/testes): usuário "admin", senha = ADMIN_PASSWORD
+  // 2) Cabeçalho X-Admin-Password (usado pelo app ao apagar do catálogo online)
+  const senhaCabecalho = req.headers['x-admin-password'];
+  if (senhaCabecalho && senhaConfere(senhaCabecalho)) return true;
+  // 3) HTTP Basic Auth (útil para curl/testes): usuário "admin", senha = ADMIN_PASSWORD
   const auth = String(req.headers.authorization || '');
   if (auth.startsWith('Basic ')) {
     const decodificado = Buffer.from(auth.slice(6), 'base64').toString('utf8');
@@ -698,9 +795,42 @@ function paginaAdmin() {
     <button type="submit" id="botaoEnviar" style="width:100%">Enviar</button>
   </form>
 
+  <h2 style="margin-top:36px">💳 Plano mensal (Pix manual)</h2>
+  <p class="meta">O catálogo pode ser visto por todos, mas assistir/baixar online exige código de acesso de assinante ativo. Você (admin) continua livre.</p>
+  <form id="formPlano">
+    <div class="linha">
+      <div class="campo"><label for="precoMensal">Preço mensal</label>
+        <input id="precoMensal" placeholder="Ex.: R$ 15,00/mês"></div>
+      <div class="campo"><label for="recebedor">Nome do recebedor</label>
+        <input id="recebedor" placeholder="Nome que aparece no Pix"></div>
+    </div>
+    <div class="campo"><label for="chavePix">Chave Pix</label>
+      <input id="chavePix" placeholder="E-mail, telefone, CPF/CNPJ ou chave aleatória"></div>
+    <div class="campo"><label for="contato">WhatsApp/contato para enviar o comprovante</label>
+      <input id="contato" placeholder="Ex.: WhatsApp (11) 99999-9999"></div>
+    <button type="submit" style="width:100%">Salvar plano</button>
+  </form>
+
+  <h3 style="margin-top:28px">Assinantes</h3>
+  <p class="meta">Quando a pessoa pagar no Pix e mandar o comprovante, cadastre aqui: o código de acesso é gerado e já vale por 30 dias. Passe o código pra ela colar no app.</p>
+  <form id="formAssinante">
+    <div class="linha">
+      <div class="campo"><label for="assNome">Nome *</label>
+        <input id="assNome" required placeholder="Nome do assinante"></div>
+      <div class="campo"><label for="assContato">Contato (WhatsApp/e-mail)</label>
+        <input id="assContato" placeholder="Para você saber quem é"></div>
+    </div>
+    <button type="submit" style="width:100%">➕ Cadastrar e ativar 30 dias</button>
+  </form>
+  <div style="overflow-x:auto;margin-top:14px"><table>
+    <thead><tr><th>Nome</th><th>Código de acesso</th><th>Status</th><th>Vencimento</th><th>Ações</th></tr></thead>
+    <tbody id="listaAssinantes"></tbody>
+  </table></div>
+
   <h2 style="margin-top:36px">No catálogo</h2>
+  <p class="meta">Use o botão <strong>🗑 Apagar</strong> para remover um filme ou episódio do servidor (o vídeo e a capa são apagados).</p>
   <div style="overflow-x:auto"><table>
-    <thead><tr><th>Título</th><th>Categoria</th><th>Temp./Ep.</th><th>Tamanho</th><th></th></tr></thead>
+    <thead><tr><th>Título</th><th>Categoria</th><th>Temp./Ep.</th><th>Tamanho</th><th>Ação</th></tr></thead>
     <tbody id="lista"></tbody>
   </table></div>
 </main>
@@ -729,11 +859,24 @@ function carregarLista() {
       });
       var tdAcao = document.createElement('td');
       var botao = document.createElement('button');
-      botao.className = 'perigo'; botao.textContent = 'Excluir';
+      botao.className = 'perigo'; botao.textContent = '🗑 Apagar';
+      botao.title = 'Apagar do servidor';
       botao.onclick = function () {
-        if (!confirm('Excluir "' + item.titulo + '"?')) return;
-        fetch('/api/item/' + item.id, { method: 'DELETE' })
-          .then(function () { carregarLista(); });
+        var detalhe = item.temporada ? (' (T' + item.temporada + ' E' + item.episodio + ')') : '';
+        if (!confirm('Apagar "' + item.titulo + '"' + detalhe + ' do servidor?\n\nO vídeo e a capa serão removidos do catálogo online. Essa ação não tem volta.')) return;
+        botao.disabled = true; botao.textContent = 'Apagando…';
+        fetch('/api/item/' + encodeURIComponent(item.id), { method: 'DELETE' })
+          .then(function (r) {
+            return r.json().catch(function () { return {}; }).then(function (dados) {
+              if (!r.ok) throw new Error(dados.erro || ('código ' + r.status));
+              mostrarMensagem('🗑 "' + item.titulo + '" apagado do servidor.', 'ok');
+              carregarLista();
+            });
+          })
+          .catch(function (e) {
+            botao.disabled = false; botao.textContent = '🗑 Apagar';
+            mostrarMensagem('❌ Não consegui apagar: ' + e.message, 'erro');
+          });
       };
       tdAcao.appendChild(botao); tr.appendChild(tdAcao);
       tbody.appendChild(tr);
@@ -784,7 +927,105 @@ document.getElementById('formUpload').addEventListener('submit', function (e) {
   xhr.open('POST', '/api/upload');
   xhr.send(dados);
 });
+function fmtData(iso) {
+  if (!iso) return '—';
+  var d = new Date(iso);
+  return isNaN(d) ? '—' : d.toLocaleDateString('pt-BR');
+}
+function rotuloStatus(a) {
+  if (a.status === 'ativa') return '✅ Ativa';
+  if (a.status === 'bloqueada') return '⛔ Bloqueada';
+  return '⌛ Vencida';
+}
+function acaoAssinante(id, acao, textoOk) {
+  fetch('/api/admin/assinantes/' + encodeURIComponent(id) + '/' + acao, { method: 'POST' })
+    .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) {
+      if (!r.ok) throw new Error(d.erro || ('código ' + r.status));
+      mostrarMensagem(textoOk, 'ok'); carregarPlanos();
+    }); })
+    .catch(function (e) { mostrarMensagem('❌ ' + e.message, 'erro'); });
+}
+function carregarPlanos() {
+  fetch('/api/admin/planos').then(function (r) { return r.json(); }).then(function (dados) {
+    var c = dados.config || {};
+    document.getElementById('precoMensal').value = c.precoMensal || '';
+    document.getElementById('chavePix').value = c.chavePix || '';
+    document.getElementById('recebedor').value = c.recebedor || '';
+    document.getElementById('contato').value = c.contato || '';
+    var tbody = document.getElementById('listaAssinantes');
+    tbody.innerHTML = '';
+    (dados.assinantes || []).forEach(function (a) {
+      var tr = document.createElement('tr');
+      [a.nome + (a.contato ? ' (' + a.contato + ')' : ''), a.codigo,
+       rotuloStatus(a), fmtData(a.vencimento)].forEach(function (texto) {
+        var td = document.createElement('td'); td.textContent = texto; tr.appendChild(td);
+      });
+      var tdAcoes = document.createElement('td');
+      var renovar = document.createElement('button');
+      renovar.className = 'secundario'; renovar.textContent = '↻ +30 dias';
+      renovar.onclick = function () { acaoAssinante(a.id, 'renovar', '✅ Assinatura de ' + a.nome + ' renovada por 30 dias.'); };
+      tdAcoes.appendChild(renovar);
+      var bloquear = document.createElement('button');
+      bloquear.className = a.bloqueado ? 'secundario' : 'perigo';
+      bloquear.textContent = a.bloqueado ? 'Desbloquear' : 'Bloquear';
+      bloquear.style.marginLeft = '6px';
+      bloquear.onclick = function () {
+        acaoAssinante(a.id, a.bloqueado ? 'desbloquear' : 'bloquear',
+          a.bloqueado ? '✅ ' + a.nome + ' desbloqueado.' : '⛔ ' + a.nome + ' bloqueado.');
+      };
+      tdAcoes.appendChild(bloquear);
+      var apagar = document.createElement('button');
+      apagar.className = 'perigo'; apagar.textContent = '🗑';
+      apagar.style.marginLeft = '6px'; apagar.title = 'Remover assinante';
+      apagar.onclick = function () {
+        if (!confirm('Remover o assinante ' + a.nome + '? O código dele para de funcionar.')) return;
+        fetch('/api/admin/assinantes/' + encodeURIComponent(a.id), { method: 'DELETE' })
+          .then(function () { mostrarMensagem('🗑 Assinante removido.', 'ok'); carregarPlanos(); });
+      };
+      tdAcoes.appendChild(apagar);
+      tr.appendChild(tdAcoes);
+      tbody.appendChild(tr);
+    });
+    if (!(dados.assinantes || []).length) {
+      var tr = document.createElement('tr');
+      var td = document.createElement('td'); td.colSpan = 5;
+      td.textContent = 'Nenhum assinante ainda.';
+      tr.appendChild(td); tbody.appendChild(tr);
+    }
+  }).catch(function () {});
+}
+document.getElementById('formPlano').addEventListener('submit', function (e) {
+  e.preventDefault();
+  fetch('/api/admin/planos/config', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      precoMensal: document.getElementById('precoMensal').value,
+      chavePix: document.getElementById('chavePix').value,
+      recebedor: document.getElementById('recebedor').value,
+      contato: document.getElementById('contato').value,
+    }),
+  }).then(function (r) {
+    if (!r.ok) throw new Error('código ' + r.status);
+    mostrarMensagem('✅ Plano salvo! Já aparece na tela de Planos do app.', 'ok');
+  }).catch(function (err) { mostrarMensagem('❌ Não consegui salvar o plano: ' + err.message, 'erro'); });
+});
+document.getElementById('formAssinante').addEventListener('submit', function (e) {
+  e.preventDefault();
+  fetch('/api/admin/assinantes', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nome: document.getElementById('assNome').value,
+      contato: document.getElementById('assContato').value,
+    }),
+  }).then(function (r) { return r.json().then(function (d) {
+    if (!r.ok) throw new Error(d.erro || ('código ' + r.status));
+    mostrarMensagem('✅ Assinante criado! Código de acesso: ' + d.assinante.codigo +
+      ' (vale até ' + fmtData(d.assinante.vencimento) + '). Passe esse código pra pessoa colar no app.', 'ok');
+    e.target.reset(); carregarPlanos();
+  }); }).catch(function (err) { mostrarMensagem('❌ ' + err.message, 'erro'); });
+});
 carregarLista();
+carregarPlanos();
 </script></body></html>`;
 }
 
@@ -798,7 +1039,7 @@ const servidor = http.createServer(async (req, res) => {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Range, Content-Type, Authorization',
+        'Access-Control-Allow-Headers': 'Range, Content-Type, Authorization, X-Admin-Password, X-Access-Code',
         'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length',
       });
       return res.end();
@@ -821,6 +1062,99 @@ const servidor = http.createServer(async (req, res) => {
           (i.titulo + ' ' + i.genero).toLowerCase().includes(busca));
       }
       return enviarJson(res, 200, { total: itens.length, itens: itens.map(itemPublico) });
+    }
+
+    if (caminho === '/api/plano' && req.method === 'GET') {
+      return enviarJson(res, 200, { ok: true, plano: configPlanoPublica() });
+    }
+
+    if (caminho === '/api/assinatura/validar' &&
+        (req.method === 'GET' || req.method === 'POST')) {
+      let codigo = codigoDaRequisicao(req, url);
+      if (req.method === 'POST') {
+        const dados = await lerJsonOuForm(req).catch(() => ({}));
+        codigo = dados.codigo || dados.acesso || codigo;
+      }
+      const a = buscarAssinantePorCodigo(codigo);
+      const status = statusAssinante(a);
+      return enviarJson(res, 200, {
+        ok: true, valida: !!a, ativa: status === 'ativa', status,
+        nome: a ? a.nome : null,
+        vencimento: a ? (a.vencimento || null) : null,
+        plano: configPlanoPublica(),
+      });
+    }
+
+    if (caminho === '/api/admin/planos' && req.method === 'GET') {
+      if (!estaAutenticado(req)) return erroJson(res, 401, 'Não autorizado.');
+      return enviarJson(res, 200, {
+        ok: true, config: configPlanoPublica(),
+        assinantes: planos.assinantes.map(assinantePublico),
+      });
+    }
+
+    if (caminho === '/api/admin/planos/config' && req.method === 'POST') {
+      if (!estaAutenticado(req)) return erroJson(res, 401, 'Não autorizado.');
+      const dados = await lerJsonOuForm(req);
+      for (const campo of ['precoMensal', 'chavePix', 'recebedor', 'contato']) {
+        if (dados[campo] !== undefined) {
+          planos.config[campo] = String(dados[campo] || '').trim().slice(0, 300);
+        }
+      }
+      await salvarPlanos();
+      return enviarJson(res, 200, { ok: true, config: configPlanoPublica() });
+    }
+
+    if (caminho === '/api/admin/assinantes' && req.method === 'POST') {
+      if (!estaAutenticado(req)) return erroJson(res, 401, 'Não autorizado.');
+      const dados = await lerJsonOuForm(req);
+      const nome = String(dados.nome || '').trim();
+      if (!nome) return erroJson(res, 400, 'Informe o nome do assinante.');
+      const dias = inteiroOuPadrao(dados.dias, 30);
+      const ativar = dados.ativar !== false && dados.ativar !== 'false';
+      const assinante = {
+        id: crypto.randomUUID(),
+        nome: nome.slice(0, 120),
+        contato: String(dados.contato || '').trim().slice(0, 120),
+        codigo: gerarCodigoAcesso(),
+        bloqueado: false,
+        vencimento: ativar
+          ? new Date(Date.now() + dias * 24 * 60 * 60 * 1000).toISOString() : null,
+        criadoEm: new Date().toISOString(),
+      };
+      planos.assinantes.push(assinante);
+      await salvarPlanos();
+      return enviarJson(res, 201, { ok: true, assinante: assinantePublico(assinante) });
+    }
+
+    let mAss = /^\/api\/admin\/assinantes\/([a-zA-Z0-9-]+)(?:\/(renovar|ativar|bloquear|desbloquear))?$/.exec(caminho);
+    if (mAss && (req.method === 'POST' || req.method === 'DELETE')) {
+      if (!estaAutenticado(req)) return erroJson(res, 401, 'Não autorizado.');
+      const indice = planos.assinantes.findIndex((a) => a.id === mAss[1]);
+      if (indice < 0) return erroJson(res, 404, 'Assinante não encontrado.');
+      const assinante = planos.assinantes[indice];
+      if (req.method === 'DELETE' && !mAss[2]) {
+        planos.assinantes.splice(indice, 1);
+        await salvarPlanos();
+        return enviarJson(res, 200, { ok: true, removido: assinantePublico(assinante) });
+      }
+      const dados = await lerJsonOuForm(req).catch(() => ({}));
+      const dias = inteiroOuPadrao(dados.dias, 30);
+      if (mAss[2] === 'renovar' || mAss[2] === 'ativar') {
+        const base = Math.max(Date.now(),
+          assinante.vencimento ? new Date(assinante.vencimento).getTime() : 0);
+        assinante.vencimento =
+          new Date(base + dias * 24 * 60 * 60 * 1000).toISOString();
+        assinante.bloqueado = false;
+      } else if (mAss[2] === 'bloquear') {
+        assinante.bloqueado = true;
+      } else if (mAss[2] === 'desbloquear') {
+        assinante.bloqueado = false;
+      } else {
+        return erroJson(res, 400, 'Ação inválida.');
+      }
+      await salvarPlanos();
+      return enviarJson(res, 200, { ok: true, assinante: assinantePublico(assinante) });
     }
 
     if (caminho === '/admin' && req.method === 'GET') {
@@ -879,6 +1213,7 @@ const servidor = http.createServer(async (req, res) => {
           path.join(DIR_CAPAS, path.basename(item.arquivoCapa)),
           { cache: 'public, max-age=86400' });
       }
+      if (!podeAssistirOnline(req, url)) return negarSemAssinatura(res);
       const caminhoVideo = path.join(DIR_VIDEOS, path.basename(item.arquivoVideo));
       if (m[1] === 'download') {
         return servirArquivo(req, res, caminhoVideo,
