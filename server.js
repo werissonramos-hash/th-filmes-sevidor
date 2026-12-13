@@ -751,7 +751,7 @@ function paginaLogin(erro) {
 </main></body></html>`;
 }
 
-function paginaAdmin() {
+function paginaAdmin(avisoPlano) {
   return `<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -795,21 +795,85 @@ function paginaAdmin() {
     <button type="submit" id="botaoEnviar" style="width:100%">Enviar</button>
   </form>
 
-  <h2 style="margin-top:36px">💳 Plano mensal (Pix manual)</h2>
+  <h2 id="plano" style="margin-top:36px">💳 Plano mensal (Pix manual)</h2>
   <p class="meta">O catálogo pode ser visto por todos, mas assistir/baixar online exige código de acesso de assinante ativo. Você (admin) continua livre.</p>
-  <form id="formPlano">
+  <form id="formPlano" method="post" action="/admin/plano" onsubmit="return salvarPlano(event)">
     <div class="linha">
       <div class="campo"><label for="precoMensal">Preço mensal</label>
-        <input id="precoMensal" placeholder="Ex.: R$ 15,00/mês"></div>
+        <input id="precoMensal" name="precoMensal" placeholder="Ex.: R$ 15,00/mês"></div>
       <div class="campo"><label for="recebedor">Nome do recebedor</label>
-        <input id="recebedor" placeholder="Nome que aparece no Pix"></div>
+        <input id="recebedor" name="recebedor" placeholder="Nome que aparece no Pix"></div>
     </div>
     <div class="campo"><label for="chavePix">Chave Pix</label>
-      <input id="chavePix" placeholder="E-mail, telefone, CPF/CNPJ ou chave aleatória"></div>
+      <input id="chavePix" name="chavePix" placeholder="E-mail, telefone, CPF/CNPJ ou chave aleatória"></div>
     <div class="campo"><label for="contato">WhatsApp/contato para enviar o comprovante</label>
-      <input id="contato" placeholder="Ex.: WhatsApp (11) 99999-9999"></div>
-    <button type="submit" style="width:100%">Salvar plano</button>
+      <input id="contato" name="contato" placeholder="Ex.: WhatsApp (11) 99999-9999"></div>
+    <button type="submit" id="botaoSalvarPlano" style="width:100%">Salvar plano</button>
+    <div id="mensagemPlano" aria-live="polite">${avisoPlano || ''}</div>
   </form>
+<script>
+// Registrado logo após o formulário (antes do resto da página): mesmo se
+// algo falhar depois, o Salvar plano já funciona. Se o JS nem rodar, o
+// formulário envia nativamente para POST /admin/plano e o servidor salva.
+var planoEditado = false;
+['precoMensal', 'recebedor', 'chavePix', 'contato'].forEach(function (id) {
+  document.getElementById(id).addEventListener('input', function () { planoEditado = true; });
+});
+function mostrarMensagemPlano(texto, classe) {
+  var div = document.getElementById('mensagemPlano');
+  div.innerHTML = '';
+  var p = document.createElement('p'); p.className = classe; p.textContent = texto;
+  div.appendChild(p);
+  if (typeof mostrarMensagem === 'function') mostrarMensagem(texto, classe);
+}
+function preencherCamposPlano(c) {
+  document.getElementById('precoMensal').value = c.precoMensal || '';
+  document.getElementById('chavePix').value = c.chavePix || '';
+  document.getElementById('recebedor').value = c.recebedor || '';
+  document.getElementById('contato').value = c.contato || '';
+}
+function salvarPlano(e) {
+  if (e && e.preventDefault) e.preventDefault();
+  var botao = document.getElementById('botaoSalvarPlano');
+  botao.disabled = true; botao.textContent = 'Salvando…';
+  mostrarMensagemPlano('Salvando o plano…', 'meta');
+  fetch('/api/admin/planos/config', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      precoMensal: document.getElementById('precoMensal').value,
+      chavePix: document.getElementById('chavePix').value,
+      recebedor: document.getElementById('recebedor').value,
+      contato: document.getElementById('contato').value,
+    }),
+  }).then(function (r) {
+    return r.json().catch(function () { return {}; }).then(function (d) {
+      if (r.status === 401) {
+        throw new Error('Sua sessão caiu (o servidor reiniciou). Recarregue esta página, entre com a senha de novo e salve outra vez — seus dados continuam nos campos.');
+      }
+      if (!r.ok) throw new Error(d.erro || ('código ' + r.status));
+      return d;
+    });
+  }).then(function (d) {
+    // Mostra nos campos exatamente o que o servidor guardou e confirma
+    // relendo o plano público, para não restar dúvida de que salvou.
+    if (d.config) preencherCamposPlano(d.config);
+    planoEditado = false;
+    return fetch('/api/plano', { credentials: 'same-origin' })
+      .then(function (r) { return r.json(); })
+      .then(function (pub) {
+        if (pub && pub.plano) preencherCamposPlano(pub.plano);
+        mostrarMensagemPlano('✅ Plano salvo! Já aparece na tela de Planos do app.', 'ok');
+        if (typeof carregarPlanos === 'function') carregarPlanos();
+      });
+  }).catch(function (err) {
+    mostrarMensagemPlano('❌ Não consegui salvar o plano: ' + err.message, 'erro');
+  }).then(function () {
+    botao.disabled = false; botao.textContent = 'Salvar plano';
+  });
+  return false;
+}
+</script>
 
   <h3 style="margin-top:28px">Assinantes</h3>
   <p class="meta">Quando a pessoa pagar no Pix e mandar o comprovante, cadastre aqui: o código de acesso é gerado e já vale por 30 dias. Passe o código pra ela colar no app.</p>
@@ -946,12 +1010,10 @@ function acaoAssinante(id, acao, textoOk) {
     .catch(function (e) { mostrarMensagem('❌ ' + e.message, 'erro'); });
 }
 function carregarPlanos() {
-  fetch('/api/admin/planos').then(function (r) { return r.json(); }).then(function (dados) {
+  fetch('/api/admin/planos', { credentials: 'same-origin' }).then(function (r) { return r.json(); }).then(function (dados) {
     var c = dados.config || {};
-    document.getElementById('precoMensal').value = c.precoMensal || '';
-    document.getElementById('chavePix').value = c.chavePix || '';
-    document.getElementById('recebedor').value = c.recebedor || '';
-    document.getElementById('contato').value = c.contato || '';
+    // Não apaga o que a pessoa já digitou se esta resposta chegar atrasada.
+    if (!planoEditado) preencherCamposPlano(c);
     var tbody = document.getElementById('listaAssinantes');
     tbody.innerHTML = '';
     (dados.assinantes || []).forEach(function (a) {
@@ -994,21 +1056,6 @@ function carregarPlanos() {
     }
   }).catch(function () {});
 }
-document.getElementById('formPlano').addEventListener('submit', function (e) {
-  e.preventDefault();
-  fetch('/api/admin/planos/config', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      precoMensal: document.getElementById('precoMensal').value,
-      chavePix: document.getElementById('chavePix').value,
-      recebedor: document.getElementById('recebedor').value,
-      contato: document.getElementById('contato').value,
-    }),
-  }).then(function (r) {
-    if (!r.ok) throw new Error('código ' + r.status);
-    mostrarMensagem('✅ Plano salvo! Já aparece na tela de Planos do app.', 'ok');
-  }).catch(function (err) { mostrarMensagem('❌ Não consegui salvar o plano: ' + err.message, 'erro'); });
-});
 document.getElementById('formAssinante').addEventListener('submit', function (e) {
   e.preventDefault();
   fetch('/api/admin/assinantes', {
@@ -1158,8 +1205,31 @@ const servidor = http.createServer(async (req, res) => {
     }
 
     if (caminho === '/admin' && req.method === 'GET') {
-      return enviarHtml(res, 200,
-        estaAutenticado(req) ? paginaAdmin() : paginaLogin());
+      if (!estaAutenticado(req)) return enviarHtml(res, 200, paginaLogin());
+      const avisoPlano = url.searchParams.get('plano') === 'salvo'
+        ? '<p class="ok">✅ Plano salvo! Já aparece na tela de Planos do app.</p>'
+        : (url.searchParams.get('plano') === 'sessao'
+          ? '<p class="erro">❌ Sua sessão caiu. Entre com a senha e salve o plano de novo.</p>'
+          : '');
+      return enviarHtml(res, 200, paginaAdmin(avisoPlano));
+    }
+
+    // Salvamento nativo do formulário do plano (reserva se o JS não rodar):
+    // salva e volta para a seção do plano já com a mensagem de sucesso.
+    if (caminho === '/admin/plano' && req.method === 'POST') {
+      if (!estaAutenticado(req)) {
+        res.writeHead(302, { Location: '/admin?plano=sessao#plano' });
+        return res.end();
+      }
+      const dados = await lerJsonOuForm(req);
+      for (const campo of ['precoMensal', 'chavePix', 'recebedor', 'contato']) {
+        if (dados[campo] !== undefined) {
+          planos.config[campo] = String(dados[campo] || '').trim().slice(0, 300);
+        }
+      }
+      await salvarPlanos();
+      res.writeHead(302, { Location: '/admin?plano=salvo#plano' });
+      return res.end();
     }
 
     if (caminho === '/admin/login' && req.method === 'POST') {
