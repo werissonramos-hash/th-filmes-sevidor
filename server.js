@@ -276,6 +276,11 @@ function erroJson(res, status, mensagem) {
   enviarJson(res, status, { ok: false, erro: mensagem });
 }
 
+function escaparHtml(texto) {
+  return String(texto || '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
 async function lerCorpoPequeno(req, limite = 64 * 1024) {
   const partes = [];
   let total = 0;
@@ -429,21 +434,33 @@ async function analisarMultipart(req, boundary) {
   return { campos, arquivos };
 }
 
-async function tratarUpload(req, res) {
+async function tratarUpload(req, res, nativo) {
+  // No envio nativo (formulário sem JS), volta para /admin com a mensagem
+  // perto do botão Enviar; no envio via JS, responde JSON como antes.
+  const falhar = (status, mensagem) => {
+    if (nativo) {
+      const destino = status === 401
+        ? '/admin?upload=sessao#upload'
+        : '/admin?upload=erro&msg=' + encodeURIComponent(mensagem) + '#upload';
+      res.writeHead(302, { Location: destino });
+      return res.end();
+    }
+    return erroJson(res, status, mensagem);
+  };
   if (!estaAutenticado(req)) {
     req.resume();
-    return erroJson(res, 401, 'Não autorizado. Faça login em /admin.');
+    return falhar( 401, 'Não autorizado. Faça login em /admin.');
   }
   const tipoConteudo = String(req.headers['content-type'] || '');
   const m = /multipart\/form-data\s*;\s*boundary=(.+)$/i.exec(tipoConteudo);
-  if (!m) return erroJson(res, 400, 'Envie o formulário como multipart/form-data.');
+  if (!m) return falhar( 400, 'Envie o formulário como multipart/form-data.');
   const boundary = m[1].trim().replace(/^"|"$/g, '');
 
   let resultado;
   try {
     resultado = await analisarMultipart(req, boundary);
   } catch (e) {
-    return erroJson(res, 400, 'Falha no upload: ' + e.message);
+    return falhar( 400, 'Falha no upload: ' + e.message);
   }
   const { campos, arquivos } = resultado;
   const limparTemporarios = async () => {
@@ -461,27 +478,27 @@ async function tratarUpload(req, res) {
     ['videos', 'video', 'arquivos'].includes(a.campo) && a.tamanho > 0);
   const capa = arquivos.find((a) => a.campo === 'capa' && a.tamanho > 0) || null;
 
-  if (!titulo) { await limparTemporarios(); return erroJson(res, 400, 'Informe o título.'); }
+  if (!titulo) { await limparTemporarios(); return falhar( 400, 'Informe o título.'); }
   if (!CATEGORIAS.includes(categoria)) {
     await limparTemporarios();
-    return erroJson(res, 400, 'Categoria inválida. Use filme, serie ou anime.');
+    return falhar( 400, 'Categoria inválida. Use filme, serie ou anime.');
   }
   if (!videos.length) {
     await limparTemporarios();
-    return erroJson(res, 400, 'Selecione pelo menos um arquivo de vídeo.');
+    return falhar( 400, 'Selecione pelo menos um arquivo de vídeo.');
   }
   for (const v of videos) {
     const ext = path.extname(v.nomeOriginal).toLowerCase();
     if (!EXT_VIDEO.includes(ext)) {
       await limparTemporarios();
-      return erroJson(res, 400,
+      return falhar( 400,
         'Formato de vídeo não aceito: ' + v.nomeOriginal +
         '. Use ' + EXT_VIDEO.join(', ') + '.');
     }
   }
   if (capa && !EXT_CAPA.includes(path.extname(capa.nomeOriginal).toLowerCase())) {
     await limparTemporarios();
-    return erroJson(res, 400, 'Formato de capa não aceito. Use jpg, png, webp ou gif.');
+    return falhar( 400, 'Formato de capa não aceito. Use jpg, png, webp ou gif.');
   }
 
   // Move os temporários para o lugar definitivo e monta os itens.
@@ -521,13 +538,19 @@ async function tratarUpload(req, res) {
   } catch (e) {
     for (const caminho of arquivosMovidos) await fsp.unlink(caminho).catch(() => {});
     await limparTemporarios();
-    return erroJson(res, 500, 'Erro ao salvar os arquivos: ' + e.message);
+    return falhar( 500, 'Erro ao salvar os arquivos: ' + e.message);
   }
 
   catalogo.push(...criados);
   await salvarCatalogo();
   console.log('Upload: "' + titulo + '" (' + categoria + ') — ' +
     criados.length + ' arquivo(s).');
+  if (nativo) {
+    res.writeHead(302, {
+      Location: '/admin?upload=ok&n=' + criados.length + '#upload',
+    });
+    return res.end();
+  }
   enviarJson(res, 201, { ok: true, itens: criados.map(itemPublico) });
 }
 
@@ -751,7 +774,7 @@ function paginaLogin(erro) {
 </main></body></html>`;
 }
 
-function paginaAdmin(avisoPlano) {
+function paginaAdmin(avisoPlano, avisoUpload) {
   return `<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -766,7 +789,7 @@ function paginaAdmin(avisoPlano) {
       '(veja o README). Defina uma senha sua antes de colocar no ar!</p>'
     : ''}
   <div id="mensagem"></div>
-  <form id="formUpload">
+  <form id="formUpload" method="post" action="/admin/upload" enctype="multipart/form-data" onsubmit="return enviarUpload(event)">
     <div class="campo"><label for="titulo">Título *</label>
       <input id="titulo" name="titulo" required placeholder="Ex.: Minha Série Favorita"></div>
     <div class="linha">
@@ -793,7 +816,80 @@ function paginaAdmin(avisoPlano) {
     <progress id="progresso" value="0" max="100" class="oculto"></progress>
     <p id="progressoTexto" class="meta"></p>
     <button type="submit" id="botaoEnviar" style="width:100%">Enviar</button>
+    <div id="mensagemUpload" aria-live="polite">${avisoUpload || ''}</div>
   </form>
+<script>
+// Registrado logo após o formulário: mesmo se algo falhar depois, o
+// Enviar já funciona com progresso. Se o JS nem rodar, o formulário
+// envia nativamente para POST /admin/upload e o servidor salva igual.
+function mostrarMensagemUpload(texto, classe) {
+  var div = document.getElementById('mensagemUpload');
+  div.innerHTML = '';
+  var p = document.createElement('p'); p.className = classe; p.textContent = texto;
+  div.appendChild(p);
+  if (typeof mostrarMensagem === 'function') mostrarMensagem(texto, classe);
+}
+function formatarTamanhoUpload(bytes) {
+  if (bytes > 1024 * 1024 * 1024) return (bytes / 1073741824).toFixed(2) + ' GB';
+  if (bytes > 1024 * 1024) return (bytes / 1048576).toFixed(1) + ' MB';
+  return Math.round(bytes / 1024) + ' KB';
+}
+document.getElementById('categoria').addEventListener('change', function (e) {
+  document.getElementById('linhaEpisodio').style.display =
+    e.target.value === 'filme' ? 'none' : 'flex';
+});
+function enviarUpload(e) {
+  if (e && e.preventDefault) e.preventDefault();
+  var form = document.getElementById('formUpload');
+  var dados = new FormData(form);
+  var xhr = new XMLHttpRequest();
+  var barra = document.getElementById('progresso');
+  var texto = document.getElementById('progressoTexto');
+  var botao = document.getElementById('botaoEnviar');
+  barra.classList.remove('oculto'); barra.value = 0;
+  botao.disabled = true; botao.textContent = 'Enviando... não feche esta página';
+  mostrarMensagemUpload('Enviando... não feche esta página.', 'meta');
+  xhr.upload.onprogress = function (ev) {
+    if (ev.lengthComputable) {
+      var pct = Math.round(ev.loaded / ev.total * 100);
+      barra.value = pct;
+      texto.textContent = pct + '% (' + formatarTamanhoUpload(ev.loaded) +
+        ' de ' + formatarTamanhoUpload(ev.total) + ')';
+    }
+  };
+  xhr.onload = function () {
+    botao.disabled = false; botao.textContent = 'Enviar';
+    barra.classList.add('oculto'); texto.textContent = '';
+    var resposta = {};
+    try { resposta = JSON.parse(xhr.responseText); } catch (err) {}
+    if (xhr.status >= 200 && xhr.status < 300) {
+      var n = (resposta.itens || []).length;
+      mostrarMensagemUpload('✅ Enviado! ' + n +
+        ' item(ns) adicionado(s) ao catálogo.', 'ok');
+      form.reset();
+      document.getElementById('temporada').value = 1;
+      document.getElementById('episodioInicial').value = 1;
+      if (typeof carregarLista === 'function') carregarLista();
+    } else if (xhr.status === 401) {
+      mostrarMensagemUpload('❌ Sua sessão caiu (o servidor reiniciou). ' +
+        'Recarregue esta página, entre com a senha de novo e envie outra vez ' +
+        '— seus dados continuam nos campos, mas escolha os arquivos de novo.', 'erro');
+    } else {
+      mostrarMensagemUpload('❌ ' + (resposta.erro ||
+        'Erro no envio (código ' + xhr.status + ').'), 'erro');
+    }
+  };
+  xhr.onerror = function () {
+    botao.disabled = false; botao.textContent = 'Enviar';
+    barra.classList.add('oculto'); texto.textContent = '';
+    mostrarMensagemUpload('❌ Falha de conexão durante o envio. ' +
+      'Confira a internet e tente de novo (arquivos menores sobem mais fácil).', 'erro');
+  };
+  xhr.open('POST', '/api/upload');
+  xhr.send(dados);
+  return false;
+}
+</script>
 
   <h2 id="plano" style="margin-top:36px">💳 Plano mensal (Pix manual)</h2>
   <p class="meta">O catálogo pode ser visto por todos, mas assistir/baixar online exige código de acesso de assinante ativo. Você (admin) continua livre.</p>
@@ -947,50 +1043,6 @@ function carregarLista() {
     });
   });
 }
-document.getElementById('categoria').addEventListener('change', function (e) {
-  document.getElementById('linhaEpisodio').style.display =
-    e.target.value === 'filme' ? 'none' : 'flex';
-});
-document.getElementById('formUpload').addEventListener('submit', function (e) {
-  e.preventDefault();
-  var dados = new FormData(e.target);
-  var xhr = new XMLHttpRequest();
-  var barra = document.getElementById('progresso');
-  var texto = document.getElementById('progressoTexto');
-  var botao = document.getElementById('botaoEnviar');
-  barra.classList.remove('oculto'); barra.value = 0;
-  botao.disabled = true; botao.textContent = 'Enviando... não feche esta página';
-  xhr.upload.onprogress = function (ev) {
-    if (ev.lengthComputable) {
-      var pct = Math.round(ev.loaded / ev.total * 100);
-      barra.value = pct;
-      texto.textContent = pct + '% (' + formatarTamanho(ev.loaded) +
-        ' de ' + formatarTamanho(ev.total) + ')';
-    }
-  };
-  xhr.onload = function () {
-    botao.disabled = false; botao.textContent = 'Enviar';
-    barra.classList.add('oculto'); texto.textContent = '';
-    var resposta = {};
-    try { resposta = JSON.parse(xhr.responseText); } catch (err) {}
-    if (xhr.status >= 200 && xhr.status < 300) {
-      mostrarMensagem('✅ Enviado! ' + resposta.itens.length +
-        ' item(ns) adicionado(s) ao catálogo.', 'ok');
-      e.target.reset();
-      document.getElementById('temporada').value = 1;
-      document.getElementById('episodioInicial').value = 1;
-      carregarLista();
-    } else {
-      mostrarMensagem('❌ ' + (resposta.erro || 'Erro no envio (código ' + xhr.status + ').'), 'erro');
-    }
-  };
-  xhr.onerror = function () {
-    botao.disabled = false; botao.textContent = 'Enviar';
-    mostrarMensagem('❌ Falha de conexão durante o envio. Tente de novo.', 'erro');
-  };
-  xhr.open('POST', '/api/upload');
-  xhr.send(dados);
-});
 function fmtData(iso) {
   if (!iso) return '—';
   var d = new Date(iso);
@@ -1205,13 +1257,31 @@ const servidor = http.createServer(async (req, res) => {
     }
 
     if (caminho === '/admin' && req.method === 'GET') {
-      if (!estaAutenticado(req)) return enviarHtml(res, 200, paginaLogin());
+      if (!estaAutenticado(req)) {
+        const caiu = url.searchParams.get('upload') === 'sessao'
+          ? 'Sua sessão caiu e o envio não foi feito. Entre com a senha e envie de novo.'
+          : (url.searchParams.get('plano') === 'sessao'
+            ? 'Sua sessão caiu. Entre com a senha e salve o plano de novo.' : '');
+        return enviarHtml(res, 200, paginaLogin(caiu));
+      }
       const avisoPlano = url.searchParams.get('plano') === 'salvo'
         ? '<p class="ok">✅ Plano salvo! Já aparece na tela de Planos do app.</p>'
         : (url.searchParams.get('plano') === 'sessao'
           ? '<p class="erro">❌ Sua sessão caiu. Entre com a senha e salve o plano de novo.</p>'
           : '');
-      return enviarHtml(res, 200, paginaAdmin(avisoPlano));
+      const qUpload = url.searchParams.get('upload');
+      const avisoUpload = qUpload === 'ok'
+        ? '<p class="ok">✅ Enviado! ' +
+          escaparHtml(url.searchParams.get('n') || '') +
+          ' item(ns) adicionado(s) ao catálogo.</p>'
+        : (qUpload === 'erro'
+          ? '<p class="erro">❌ ' +
+            escaparHtml(url.searchParams.get('msg') || 'Erro no envio.') + '</p>'
+          : (qUpload === 'sessao'
+            ? '<p class="erro">❌ Sua sessão caiu e o envio não foi feito. ' +
+              'Envie de novo.</p>'
+            : ''));
+      return enviarHtml(res, 200, paginaAdmin(avisoPlano, avisoUpload));
     }
 
     // Salvamento nativo do formulário do plano (reserva se o JS não rodar):
@@ -1267,7 +1337,13 @@ const servidor = http.createServer(async (req, res) => {
     }
 
     if (caminho === '/api/upload' && req.method === 'POST') {
-      return await tratarUpload(req, res);
+      return await tratarUpload(req, res, false);
+    }
+
+    // Upload nativo do formulário (reserva se o JS não rodar): salva e
+    // volta para /admin com a mensagem perto do botão Enviar.
+    if (caminho === '/admin/upload' && req.method === 'POST') {
+      return await tratarUpload(req, res, true);
     }
 
     let m = /^\/api\/item\/([a-zA-Z0-9-]+)$/.exec(caminho);
