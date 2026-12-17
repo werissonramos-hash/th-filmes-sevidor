@@ -8,6 +8,8 @@
  *   PORT            porta do servidor (padrão: 3000)
  *   ADMIN_PASSWORD  senha da área /admin (se não definir, usa o padrão
  *                   documentado no README e avisa no log — troque!)
+ *   DAYA_PASSWORD   senha da Daya para publicar preços/serviços/promoções
+ *                   do app Daya Unhas (padrão simples: daya123 — troque!)
  *   DATA_DIR        pasta dos dados (padrão: ./data ao lado deste arquivo)
  */
 const http = require('node:http');
@@ -22,6 +24,8 @@ const PORT = parseInt(process.env.PORT, 10) || 3000;
 const SENHA_PADRAO = 'admin123';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || SENHA_PADRAO;
 const USANDO_SENHA_PADRAO = !process.env.ADMIN_PASSWORD;
+// Daya Unhas: senha simples dela para publicar preços online (app + web).
+const DAYA_PASSWORD = process.env.DAYA_PASSWORD || 'daya123';
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
   : path.join(__dirname, 'data');
@@ -30,6 +34,7 @@ const DIR_CAPAS = path.join(DATA_DIR, 'capas');
 const DIR_TMP = path.join(DATA_DIR, 'tmp');
 const ARQUIVO_CATALOGO = path.join(DATA_DIR, 'catalogo.json');
 const ARQUIVO_PLANOS = path.join(DATA_DIR, 'planos.json');
+const ARQUIVO_DAYA = path.join(DATA_DIR, 'daya.json');
 const CATEGORIAS = ['filme', 'serie', 'anime'];
 const EXT_VIDEO = ['.mp4', '.m4v', '.webm', '.mov', '.mkv', '.avi'];
 const EXT_CAPA = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
@@ -49,6 +54,94 @@ let planos = {
   assinantes: [],
 };
 let filaPlanos = Promise.resolve();
+// Daya Unhas online: serviços/preços/promoções/dados que a Daya publica do
+// app dela; clientes (APK e web) baixam ao abrir. Começa com os valores
+// atuais do app e publicado=false: enquanto ela não publicar a primeira
+// vez, os apps mantêm os dados locais e nada é sobrescrito.
+function dayaPadrao() {
+  return {
+    publicado: false,
+    atualizadoEm: null,
+    servicos: [
+      { n: 'Mão', d: 'Cutícula, lixamento e esmaltação', p: 35, dur: '45 min' },
+      { n: 'Pé', d: 'Cutícula, lixamento e esmaltação', p: 40, dur: '50 min' },
+      { n: 'Mão + Pé', d: 'O combo completo para sair pronta', p: 65, dur: '1h30' },
+      { n: 'Esmaltação em gel', d: 'Brilho intenso e longa duração', p: 70, dur: '1h' },
+      { n: 'Banho de gel', d: 'Força e proteção para a unha natural', p: 90, dur: '1h30' },
+      { n: 'Alongamento em fibra', d: 'Comprimento e formato dos sonhos', p: 150, dur: '2h30' },
+      { n: 'Manutenção do alongamento', d: 'Reposição e acabamento perfeito', p: 90, dur: '1h30' },
+      { n: 'Nail art / decoração', d: 'Desenho personalizado por unha', p: 10, dur: '15 min' },
+    ],
+    promocoes: [
+      { t: 'Combo Mão + Pé', d: 'Mão e pé completos com acabamento premium', old: 80, p: 65, valid: 'Consulte os dias da promoção', code: '' },
+      { t: 'Primeira visita', d: 'Para conhecer o trabalho da Daya', old: 70, p: 55, valid: 'Para novas clientes', code: 'BEMVINDA' },
+    ],
+    info: {
+      nome: 'Daya', whats: '95991739163', instagram: '',
+      endereco: 'Rua José Maria Carneiro, 507',
+      horario: 'Segunda a sábado • 9h às 18h',
+      slogan: 'Atendimento com carinho, capricho e acabamento premium.',
+      pix_chave: 'dayasilvamel@gmail.com', pix_recebedor: 'Daya', pix_cidade: '',
+      fidelidade_meta: 5, fidelidade_premio: '1 esmaltação grátis',
+    },
+  };
+}
+let daya = dayaPadrao();
+let filaDaya = Promise.resolve();
+function salvarDaya() {
+  const tarefa = filaDaya.then(async () => {
+    const tmp = ARQUIVO_DAYA + '.tmp';
+    await fsp.writeFile(tmp, JSON.stringify(daya, null, 2), 'utf8');
+    await fsp.rename(tmp, ARQUIVO_DAYA);
+  });
+  filaDaya = tarefa.catch(() => {});
+  return tarefa;
+}
+function textoLimpo(v, max) { return String(v == null ? '' : v).slice(0, max).trim(); }
+function precoLimpo(v) {
+  const n = Number(String(v == null ? '' : v).replace(',', '.'));
+  return Number.isFinite(n) && n >= 0 && n <= 100000 ? Math.round(n * 100) / 100 : 0;
+}
+function limparDadosDaya(dados) {
+  const servicos = (Array.isArray(dados.servicos) ? dados.servicos : [])
+    .slice(0, 50).map((o) => ({
+      n: textoLimpo(o && o.n, 80), d: textoLimpo(o && o.d, 160),
+      p: precoLimpo(o && o.p), dur: textoLimpo(o && o.dur, 30),
+    })).filter((o) => o.n);
+  const promocoes = (Array.isArray(dados.promocoes) ? dados.promocoes : [])
+    .slice(0, 20).map((o) => ({
+      t: textoLimpo(o && o.t, 80), d: textoLimpo(o && o.d, 160),
+      old: precoLimpo(o && o.old), p: precoLimpo(o && o.p),
+      valid: textoLimpo(o && o.valid, 80), code: textoLimpo(o && o.code, 30),
+    })).filter((o) => o.t);
+  const i = (dados.info && typeof dados.info === 'object') ? dados.info : {};
+  // Campo crítico vazio mantém o valor anterior (não apaga endereço/Pix).
+  const ant = (daya && daya.info) || {};
+  for (const k of ['nome','whats','endereco','horario','slogan','pix_chave','pix_recebedor'])
+    if (!textoLimpo(i[k], 200) && ant[k]) i[k] = ant[k];
+  const meta = parseInt(i.fidelidade_meta, 10);
+  return {
+    servicos, promocoes,
+    info: {
+      nome: textoLimpo(i.nome, 40) || 'Daya',
+      whats: textoLimpo(i.whats, 20).replace(/[^0-9]/g, ''),
+      instagram: textoLimpo(i.instagram, 60),
+      endereco: textoLimpo(i.endereco, 160),
+      horario: textoLimpo(i.horario, 80),
+      slogan: textoLimpo(i.slogan, 160),
+      pix_chave: textoLimpo(i.pix_chave, 120),
+      pix_recebedor: textoLimpo(i.pix_recebedor, 60) || 'Daya',
+      pix_cidade: textoLimpo(i.pix_cidade, 60),
+      fidelidade_meta: Number.isFinite(meta) ? Math.max(2, Math.min(12, meta)) : 5,
+      fidelidade_premio: textoLimpo(i.fidelidade_premio, 80) || '1 esmaltação grátis',
+    },
+  };
+}
+function senhaDayaConfere(tentativa) {
+  const a = crypto.createHash('sha256').update(String(tentativa || '')).digest();
+  const b = crypto.createHash('sha256').update(DAYA_PASSWORD).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 async function prepararPastas() {
   await fsp.mkdir(DIR_VIDEOS, { recursive: true });
@@ -77,6 +170,19 @@ async function prepararPastas() {
       console.error('Aviso: não consegui ler planos.json (' + e.message + '). Começando vazio.');
     }
     await salvarPlanos();
+  }
+  try {
+    const texto = await fsp.readFile(ARQUIVO_DAYA, 'utf8');
+    const dados = JSON.parse(texto);
+    if (dados && typeof dados === 'object' && Array.isArray(dados.servicos)) {
+      daya = Object.assign(dayaPadrao(), dados);
+      daya.info = Object.assign(dayaPadrao().info, dados.info || {});
+    }
+  } catch (e) {
+    if (e.code !== 'ENOENT') {
+      console.error('Aviso: não consegui ler daya.json (' + e.message + '). Começando com os valores padrão.');
+    }
+    await salvarDaya();
   }
 }
 
@@ -1282,6 +1388,119 @@ carregarPlanos();
 }
 
 // ---------------------------------------------------------------- rotas
+// ---------------------------------------------------------------- assistir junto (HD TH)
+// Salas em memória: sincroniza play/pausa/posição entre aparelhos.
+// O filme não passa pelo servidor. Sala some ao reiniciar (plano
+// gratuito) e depois de 2h sem uso — basta criar outra com novo código.
+const salas = new Map(); // codigo -> {estado, participantes:Map, atualizadoEm}
+function limparSalas() {
+  const limite = Date.now() - 2 * 60 * 60 * 1000;
+  for (const [codigo, sala] of salas) {
+    if (sala.atualizadoEm < limite) {
+      if (sala.stream && sala.stream.arquivo)
+        fs.unlink(sala.stream.arquivo, () => {});
+      salas.delete(codigo);
+    }
+  }
+}
+function codigoSalaValido(c) {
+  return /^[A-Z0-9]{4,10}$/.test(String(c || '').toUpperCase());
+}
+function gerarCodigoSala() {
+  const alfabeto = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let codigo;
+  do {
+    codigo = Array.from(crypto.randomBytes(6))
+      .map((b) => alfabeto[b % alfabeto.length]).join('');
+  } while (salas.has(codigo));
+  return codigo;
+}
+function estadoSalaPublico(sala) {
+  if (!sala) return null;
+  const st = sala.stream || {};
+  return Object.assign({}, sala.estado, {
+    participantes: sala.participantes.size,
+    transmitindo: !!sala.stream,
+    streamNome: st.nome || '',
+    streamRecebido: st.recebido || 0,
+    streamTotal: st.total || 0,
+    streamPronto: !!st.pronto,
+  });
+}
+// Transmissão do filme do anfitrião: ele envia o arquivo em pedaços e
+// o convidado assiste enquanto chega (relay). O arquivo fica temporário
+// no servidor e some com a sala / ao reiniciar o plano gratuito.
+async function servirStreamSala(req, res, sala) {
+  const st = sala.stream;
+  if (!st || !st.recebido) return erroJson(res, 404, 'Transmissão ainda não começou.');
+  const total = st.total || st.recebido;
+  let inicio = 0;
+  const range = String(req.headers.range || '');
+  const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+  if (m) inicio = Math.min(Number(m[1]) || 0, Math.max(0, total - 1));
+  const ext = path.extname(st.nome || '').toLowerCase();
+  res.writeHead(m ? 206 : 200, {
+    'Content-Type': MIME[ext] || 'video/mp4',
+    'Content-Length': Math.max(0, total - inicio),
+    'Accept-Ranges': 'bytes',
+    ...(m ? { 'Content-Range': 'bytes ' + inicio + '-' + (total - 1) + '/' + total } : {}),
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-store',
+  });
+  if (req.method === 'HEAD') return res.end();
+  let pos = inicio;
+  let semProgressoDesde = Date.now();
+  const fd = await fsp.open(st.arquivo, 'r').catch(() => null);
+  if (!fd) return res.end();
+  try {
+    while (pos < total) {
+      if (res.destroyed || res.writableEnded) break;
+      const disponivel = Math.min(st.recebido, total);
+      if (pos < disponivel) {
+        const ler = Math.min(512 * 1024, disponivel - pos);
+        const buf = Buffer.alloc(ler);
+        const { bytesRead } = await fd.read(buf, 0, ler, pos);
+        if (bytesRead <= 0) { await new Promise((r) => setTimeout(r, 400)); continue; }
+        pos += bytesRead;
+        semProgressoDesde = Date.now();
+        if (!res.write(buf.subarray(0, bytesRead)))
+          await new Promise((r) => res.once('drain', r));
+      } else if (st.pronto) {
+        break;
+      } else {
+        // espera o próximo pedaço chegar do celular do anfitrião
+        if (Date.now() - semProgressoDesde > 120 * 1000) break;
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+  } catch (e) { /* convidado saiu */ }
+  try { await fd.close(); } catch (e) {}
+  if (!res.writableEnded) res.end();
+}
+function tocarParticipante(sala, deviceId) {
+  if (deviceId) sala.participantes.set(String(deviceId).slice(0, 64), Date.now());
+  const limite = Date.now() - 60 * 1000;
+  for (const [id, visto] of sala.participantes) {
+    if (visto < limite) sala.participantes.delete(id);
+  }
+  sala.atualizadoEm = Date.now();
+}
+function guardarEstadoSala(sala, dados) {
+  sala.estado = {
+    codigo: sala.codigo,
+    deviceId: String(dados.deviceId || '').slice(0, 64),
+    acao: String(dados.acao || 'estado').slice(0, 30),
+    pos: Math.max(0, Math.min(Number(dados.pos) || 0, 24 * 3600 * 1000)),
+    playing: !!dados.playing,
+    titulo: String(dados.titulo || '').slice(0, 200),
+    dur: Math.max(0, Number(dados.dur) || 0),
+    seq: Number(dados.seq) || 0,
+    ts: Number(dados.ts) || Date.now(),
+    serverTs: Date.now(),
+  };
+  tocarParticipante(sala, dados.deviceId);
+}
+
 const servidor = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
@@ -1291,7 +1510,7 @@ const servidor = http.createServer(async (req, res) => {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Range, Content-Type, Authorization, X-Admin-Password, X-Access-Code',
+        'Access-Control-Allow-Headers': 'Range, Content-Type, Authorization, X-Admin-Password, X-Access-Code, X-Daya-Password',
         'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length',
       });
       return res.end();
@@ -1302,6 +1521,18 @@ const servidor = http.createServer(async (req, res) => {
     }
     if (caminho === '/health' && req.method === 'GET') {
       return enviarJson(res, 200, { ok: true, itens: catalogo.length });
+    }
+
+    // Versão atual do HD TH (atualização automática do app).
+    // Ao lançar versão nova, suba hd-th.apk e hd-th-versao.json no GitHub
+    // e atualize os números abaixo junto com o server.js.
+    if (caminho === '/hd-th/versao.json' && req.method === 'GET') {
+      return enviarJson(res, 200, {
+        versionCode: 70,
+        versionName: '2.9',
+        apk: 'https://raw.githubusercontent.com/werissonramos-hash/th-filmes-sevidor/main/hd-th.apk',
+        novidades: 'HD TH 2.9! Modo cinema, assistir junto com transmissão do seu filme e amplificador de volume. Conversor removido.',
+      });
     }
 
     if (caminho === '/api/catalogo' && req.method === 'GET') {
@@ -1318,6 +1549,128 @@ const servidor = http.createServer(async (req, res) => {
 
     if (caminho === '/api/plano' && req.method === 'GET') {
       return enviarJson(res, 200, { ok: true, plano: configPlanoPublica() });
+    }
+
+    // Daya Unhas online: clientes leem preços/serviços/promoções ao abrir
+    // o app (APK e web); só a Daya publica, com a senha dela no cabeçalho
+    // X-Daya-Password (ou campo "senha" no corpo).
+    if (caminho === '/api/daya' && req.method === 'GET') {
+      return enviarJson(res, 200, Object.assign({ ok: true }, daya));
+    }
+    if (caminho === '/api/daya' && req.method === 'POST') {
+      const ip = req.socket.remoteAddress || '';
+      if (loginBloqueado(ip)) return erroJson(res, 429, 'Muitas tentativas. Espere alguns minutos e tente de novo.');
+      const dados = await lerJsonOuForm(req).catch(() => null);
+      if (!dados) return erroJson(res, 400, 'Não consegui ler os dados enviados.');
+      const senha = req.headers['x-daya-password'] || dados.senha || '';
+      if (!senhaDayaConfere(senha)) {
+        registrarFalhaLogin(ip);
+        return erroJson(res, 401, 'Senha da Daya não confere.');
+      }
+      const limpo = limparDadosDaya(dados);
+      if (!limpo.servicos.length)
+        return erroJson(res, 400, 'Envie pelo menos um serviço com nome e preço.');
+      daya = Object.assign({ publicado: true, atualizadoEm: Date.now() }, limpo);
+      await salvarDaya();
+      return enviarJson(res, 200, Object.assign({ ok: true }, daya));
+    }
+
+    // Assistir junto (HD TH): sala com código, sem enviar o filme.
+    if (caminho === '/api/sala/criar' && req.method === 'POST') {
+      limparSalas();
+      if (salas.size >= 500) return erroJson(res, 429, 'Muitas salas abertas. Tente de novo em alguns minutos.');
+      const dados = await lerJsonOuForm(req).catch(() => ({}));
+      let codigo = String(dados.codigo || '').toUpperCase();
+      if (!codigoSalaValido(codigo) || salas.has(codigo)) codigo = gerarCodigoSala();
+      const sala = { codigo, estado: null, participantes: new Map(), atualizadoEm: Date.now() };
+      salas.set(codigo, sala);
+      guardarEstadoSala(sala, Object.assign({}, dados, { codigo }));
+      return enviarJson(res, 200, { ok: true, codigo, estado: estadoSalaPublico(sala) });
+    }
+    if (caminho === '/api/sala/entrar' && req.method === 'POST') {
+      limparSalas();
+      const dados = await lerJsonOuForm(req).catch(() => ({}));
+      const codigo = String(dados.codigo || '').toUpperCase();
+      const sala = salas.get(codigo);
+      if (!sala) return erroJson(res, 404, 'Sala não encontrada.');
+      tocarParticipante(sala, dados.deviceId);
+      return enviarJson(res, 200, { ok: true, codigo, estado: estadoSalaPublico(sala) });
+    }
+    if (caminho === '/api/sala/estado' && req.method === 'POST') {
+      const dados = await lerJsonOuForm(req).catch(() => ({}));
+      const codigo = String(dados.codigo || '').toUpperCase();
+      const sala = salas.get(codigo);
+      if (!sala) return erroJson(res, 404, 'Sala não encontrada.');
+      guardarEstadoSala(sala, dados);
+      return enviarJson(res, 200, { ok: true, codigo, estado: estadoSalaPublico(sala) });
+    }
+    if (caminho === '/api/sala/estado' && req.method === 'GET') {
+      const codigo = String(url.searchParams.get('codigo') || '').toUpperCase();
+      const sala = salas.get(codigo);
+      if (!sala) return erroJson(res, 404, 'Sala não encontrada.');
+      tocarParticipante(sala, url.searchParams.get('deviceId'));
+      return enviarJson(res, 200, { ok: true, codigo, estado: estadoSalaPublico(sala) });
+    }
+    if (caminho === '/api/sala/sair' && req.method === 'POST') {
+      const dados = await lerJsonOuForm(req).catch(() => ({}));
+      const sala = salas.get(String(dados.codigo || '').toUpperCase());
+      if (sala && dados.deviceId) sala.participantes.delete(String(dados.deviceId));
+      return enviarJson(res, 200, { ok: true });
+    }
+    if (caminho === '/api/sala/stream/iniciar' && req.method === 'POST') {
+      const dados = await lerJsonOuForm(req).catch(() => ({}));
+      const sala = salas.get(String(dados.codigo || '').toUpperCase());
+      if (!sala) return erroJson(res, 404, 'Sala não encontrada.');
+      const total = Number(dados.tamanho) || 0;
+      if (total <= 0 || total > 8 * 1024 * 1024 * 1024)
+        return erroJson(res, 400, 'Filme grande demais para transmitir (máximo 8 GB). Converta para 720p antes.');
+      await fsp.mkdir(DIR_TMP, { recursive: true });
+      const arquivo = path.join(DIR_TMP, 'sala-' + sala.codigo + '.bin');
+      await fsp.writeFile(arquivo, Buffer.alloc(0));
+      sala.stream = {
+        arquivo,
+        nome: String(dados.nome || 'filme.mp4').slice(0, 200),
+        total, recebido: 0, pronto: false,
+        deviceId: String(dados.deviceId || '').slice(0, 64),
+      };
+      tocarParticipante(sala, dados.deviceId);
+      return enviarJson(res, 200, { ok: true, estado: estadoSalaPublico(sala) });
+    }
+    if (caminho === '/api/sala/stream/pedaco' && req.method === 'POST') {
+      const sala = salas.get(String(url.searchParams.get('codigo') || '').toUpperCase());
+      if (!sala || !sala.stream) return erroJson(res, 404, 'Transmissão não iniciada.');
+      const offset = Number(url.searchParams.get('offset')) || 0;
+      const partes = []; let tamanho = 0;
+      for await (const pedaco of req) {
+        tamanho += pedaco.length;
+        if (tamanho > 8 * 1024 * 1024) return erroJson(res, 413, 'Pedaço grande demais.');
+        partes.push(pedaco);
+      }
+      if (offset !== sala.stream.recebido)
+        return enviarJson(res, 409, { ok: false, recebido: sala.stream.recebido,
+          erro: 'Pedaço fora de ordem.' });
+      await fsp.appendFile(sala.stream.arquivo, Buffer.concat(partes));
+      sala.stream.recebido += tamanho;
+      if (sala.stream.recebido >= sala.stream.total) sala.stream.pronto = true;
+      tocarParticipante(sala, url.searchParams.get('deviceId'));
+      return enviarJson(res, 200, { ok: true, recebido: sala.stream.recebido,
+        total: sala.stream.total, pronto: sala.stream.pronto });
+    }
+    if (caminho === '/api/sala/stream/fim' && req.method === 'POST') {
+      const dados = await lerJsonOuForm(req).catch(() => ({}));
+      const sala = salas.get(String(dados.codigo || '').toUpperCase());
+      if (!sala || !sala.stream) return erroJson(res, 404, 'Transmissão não iniciada.');
+      sala.stream.pronto = true;
+      sala.stream.total = sala.stream.recebido || sala.stream.total;
+      tocarParticipante(sala, dados.deviceId);
+      return enviarJson(res, 200, { ok: true, estado: estadoSalaPublico(sala) });
+    }
+    if (caminho === '/api/sala/stream/video' &&
+        (req.method === 'GET' || req.method === 'HEAD')) {
+      const sala = salas.get(String(url.searchParams.get('codigo') || '').toUpperCase());
+      if (!sala) return erroJson(res, 404, 'Sala não encontrada.');
+      tocarParticipante(sala, url.searchParams.get('deviceId'));
+      return await servirStreamSala(req, res, sala);
     }
 
     if (caminho === '/api/assinatura/validar' &&

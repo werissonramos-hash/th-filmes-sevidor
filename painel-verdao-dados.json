@@ -1,0 +1,115 @@
+{
+  "apps": [
+    {
+      "nome": "HD TH",
+      "proximo": "Testar v2.9 e subir hd-th.apk + hd-th-versao.json + server.js + painel-verdao-dados.json no GitHub",
+      "status": "Sem conversor; modo cinema + assistir junto transmitindo",
+      "versao": "v2.9"
+    },
+    {
+      "nome": "TH Filmes e Séries",
+      "proximo": "Reenviar filmes após reinício",
+      "status": "Servidor grátis pode apagar catálogo",
+      "versao": "v3.8"
+    },
+    {
+      "nome": "HTv",
+      "proximo": "Testar canais ao vivo",
+      "status": "Aguardando teste",
+      "versao": "v1.0"
+    },
+    {
+      "nome": "Drive Play",
+      "proximo": "Testar backup",
+      "status": "Google Drive conectado",
+      "versao": "v1.4"
+    },
+    {
+      "nome": "Face TH",
+      "proximo": "Confirmar no 73EFOOTBALL",
+      "status": "Teste no jogo pendente",
+      "versao": "v3.1.8"
+    },
+    {
+      "nome": "Movimentos TH",
+      "proximo": "Confirmar cores no jogo",
+      "status": "Segundo modelo em teste",
+      "versao": "v1.9"
+    },
+    {
+      "nome": "Painel Verdão",
+      "proximo": "Subir painel-verdao-dados.json atualizado no GitHub junto com server.js",
+      "status": "Busca informações online",
+      "versao": "v1.0"
+    },
+    {
+      "nome": "Daya Unhas",
+      "versao": "v1.8",
+      "status": "Preços online: Daya publica, clientes veem atualizado",
+      "proximo": "Subir server.js no GitHub; Daya publicar com a senha dela"
+    },
+    {
+      "nome": "Edit TH",
+      "versao": "v1.0",
+      "status": "Editor de vídeo premium",
+      "proximo": "Testar exportar vídeo 720p"
+    }
+  ],
+  "atualizadoEm": "16/12/2026",
+  "conteudo": [
+    {
+      "detalhe": "Luma falando + porquinho verde, postado 16/12",
+      "status": "Publicado",
+      "titulo": "Vídeo Mercado da Bola — Danilo"
+    },
+    {
+      "detalhe": "Aguardando aprovação",
+      "status": "Roteiro pronto",
+      "titulo": "Estreia atemporal da Luma"
+    }
+  ],
+  "manchete": "Proposta na mesa pelo Danilo!",
+  "mancheteTexto": "Palmeiras ofereceu €15 milhões + Rômulo ao Botafogo. Fogão quer mais de €20 milhões. Danilo é o plano A do Abel para 2027 e Veiga retorna do América-MEX.",
+  "noticias": [
+    {
+      "fonte": "ge / UOL Esporte",
+      "link": "",
+      "texto": "Botafogo quer mais de €20 milhões e diz que não está em liquidação.",
+      "titulo": "Proposta pelo Danilo: €15 milhões + Rômulo"
+    },
+    {
+      "fonte": "Futebol Interior",
+      "link": "",
+      "texto": "Empréstimo ao América-MEX termina em dezembro; Veiga volta aos planos do Abel.",
+      "titulo": "Raphael Veiga retorna ao Palmeiras"
+    },
+    {
+      "fonte": "UOL Esporte",
+      "link": "",
+      "texto": "Foco na Supercopa contra o Flamengo e na Recopa.",
+      "titulo": "Verdão planeja 2027 mantendo a base campeã"
+    }
+  ],
+  "pendencias": [
+    {
+      "feito": false,
+      "texto": "Testar conversor HD TH v2.8: converter episódio 480p para 720p; se falhar, tocar em Copiar erro e colar na conversa"
+    },
+    {
+      "feito": false,
+      "texto": "Depois do teste, subir no GitHub os 4 arquivos: hd-th.apk, hd-th-versao.json, server.js e painel-verdao-dados.json (v2.8) — o server.js liga a transmissão do assistir junto"
+    },
+    {
+      "feito": false,
+      "texto": "Testar assistir junto com filme pequeno ou já convertido em 720p"
+    },
+    {
+      "feito": false,
+      "texto": "Testar HTv no celular"
+    },
+    {
+      "feito": false,
+      "texto": "Testar Movimentos TH v1.9 no jogo"
+    }
+  ]
+}
